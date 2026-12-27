@@ -1,0 +1,33 @@
+{
+  "id": "amoled-black",
+  "name": "Amoled Black",
+  "base": "dark",
+  "readonly": true,
+  "note": "Pure black window, white ink, one hairline. The ambient layer is silver silk on graphite: six large flows cross the canvas diagonally at 0.42-0.62 alpha on a calm 42s clock, so the weave reads through every glass panel. Panels sit at 0.56 surface alpha and 16px blur, so the silk refracts rather than hides.",
+  "colors": {
+    "bg": "#000000",
+    "accent": "#ffffff",
+    "surface": "#0a0a0c",
+    "surface2": "#121215",
+    "ink": "#ffffff",
+    "line": "#1a1a1e"
+  },
+  "glass": {
+    "blur_px": 16,
+    "surface_alpha": 0.56
+  },
+  "ambient": {
+    "mode": "live",
+    "speed_sec": 42,
+    "intensity": 100,
+    "pause_on_infer": true,
+    "gradients": [
+      { "color": "#d8dce6", "x": 12.0, "y": 18.0, "size": 112.0, "alpha": 0.52 },
+      { "color": "#9aa0ad", "x": 78.0, "y": 74.0, "size": 122.0, "alpha": 0.46 },
+      { "color": "#5b606b", "x": 44.0, "y": 122.0, "size": 140.0, "alpha": 0.44 },
+      { "color": "#ffffff", "x": 66.0, "y": 24.0, "size": 74.0, "alpha": 0.42 },
+      { "color": "#7d838f", "x": 6.0, "y": 96.0, "size": 98.0, "alpha": 0.48 },
+      { "color": "#b6bcc8", "x": 92.0, "y": 40.0, "size": 106.0, "alpha": 0.62 }
+    ]
+  }
+}

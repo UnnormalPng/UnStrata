@@ -1,0 +1,551 @@
+/* tokens.css - layer 1 of 3: the design contract.
+   Spacing, type, corners, motion and the colour ladders are declared exactly once, here. Colour
+   never leaks into a component sheet: a rule reads a token, a token reads a scheme or a curated
+   palette, and those ladders are this file. ./theme.js moves the root between the seven presets - the
+   two canonical pure-achromatic schemes (dark and light) and the five curated workstation palettes -
+   and paints nothing but the font stack and the canvas colour inline, so this sheet is the whole
+   story of what the window looks like.
+
+   The surface contract (dark): the canvas and the rail are pure #000000; elevated cards, code blocks,
+   inspector sections and active inputs sit on the #090909..#111111 steps; the structural hairline is
+   1px #1c1c1c and the active or focused contour is #333333; primary ink is #f4f4f4, secondary
+   metadata #8e8e8e, muted labels #5c5c5c; the primary CTA is a crisp monochrome #ffffff fill with
+   #000000 ink. The light scheme is the clean inversion: #ffffff canvas, #f7f7f7 secondary surfaces,
+   1px #e2e2e2 hairlines, #111111 ink, and a #000000 CTA with #ffffff ink.
+   Every number on the page - token counters, tok/s readouts, VRAM and RAM gauges, timestamps, slider
+   values - reads --st-numeric, so a streaming figure never nudges its neighbours. */
+
+/* ---------- local faces ----------
+   Two variable families ship inside the release, in `fonts/` next to this sheet: Inter is the
+   interface, Open Sans is the choice the person makes in App settings -> Appearance. Both files are
+   local, so a window never waits on a network face, and `swap` means the canvas paints with the
+   fallback for the moment a face is still loading. A variable file carries the whole weight axis, so
+   one declaration covers 100-900 and no static weight is listed. */
+@font-face {
+  font-family: "Inter";
+  src: url("fonts/Inter-VariableFont_opsz,wght.ttf");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Inter";
+  src: url("fonts/Inter-Italic-VariableFont_opsz,wght.ttf");
+  font-weight: 100 900;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Open Sans";
+  src: url("fonts/OpenSans-VariableFont_wdth,wght.ttf");
+  font-weight: 300 800;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Open Sans";
+  src: url("fonts/OpenSans-Italic-VariableFont_wdth,wght.ttf");
+  font-weight: 300 800;
+  font-style: italic;
+  font-display: swap;
+}
+
+:root {
+  /* spacing ladder: 2, 4, 8, 12, 16, 24. One step per decision, so a gap is never a magic number. */
+  --st-space-hairline: 2px;
+  --st-space-tight: 4px;
+  --st-space-base: 8px;
+  --st-space-inline: 12px;
+  --st-space-block: 16px;
+  --st-space-panel: 24px;
+
+  /* The conversation's measure. The transcript column and the composer read this one number, so the
+     two columns share an axis at every window width, rail state and drawer state. The workstation
+     drawing fixes it at 780px: a reading column a hand can hold, with fluid wrap below it. */
+  --st-chat-measure: 780px;
+
+  /* typography - the document's roles. `--st-font-sans` is the one family the interface reads, and
+     ./theme.js writes it from the person's stored choice; the host's own stacks still land on the
+     chat and code roles. `--st-font` is an alias of the sans role so an older rule keeps working. */
+  --st-font-sans: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+  --st-font: var(--st-font-sans);
+  --st-text-xs: 11px;
+  --st-text-note: 12px;
+  --st-text-sm: 13px;
+  --st-text-md: 15px;
+  --st-text-lg: 18px;
+  --st-weight-regular: 400;
+  --st-weight-medium: 500;
+  --st-weight-semibold: 600;
+  --st-track-cap: 0.06em;
+  --st-track-soft: 0.04em;
+  --st-track-title: -0.015em;
+  --st-leading-tight: 1.25;
+  --st-leading-base: 1.45;
+  --st-leading-loose: 1.7;
+  --st-ui-style: normal;
+}
+
+html[data-unstrata-v2] {
+  --st-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --st-anim-dur: 0.18s;
+  --st-dur: var(--st-anim-dur);
+  --st-dur-in: calc(var(--st-anim-dur) * 1.11);
+  --st-dur-out: calc(var(--st-anim-dur) * 0.78);
+  --st-dur-switch: calc(var(--st-anim-dur) * 1.33);
+  --st-dur-toggle: 0.16s;
+  /* The calm motion ladder: hover and press answers at 120ms, switches and arrivals at 160ms,
+     the slower view and sheet moves at 200ms. Every animated rule reads one of these, never a
+     typed number, so the single reduced-motion block below can quiet the whole app at once. */
+  --st-dur-fast: 0.12s;
+  --st-dur-normal: 0.16s;
+  --st-dur-slow: 0.2s;
+  --st-step: 6px;
+  --st-arrive: opacity var(--st-dur-in) var(--st-ease), transform var(--st-dur-in) var(--st-ease);
+  --st-depart: opacity var(--st-dur-out) var(--st-ease), transform var(--st-dur-out) var(--st-ease);
+  --st-r-sm: 12px;
+  --st-r-md: 14px;
+  --st-r-lg: 16px;
+  --st-r-btn: 12px;
+  --st-r-btn-md: 14px;
+  --st-r-capsule: 14px;
+  --st-r-xs: 8px;
+  --st-r-micro: 6px;
+  --st-r-hair: 2px;
+  --st-r-pill: 999px;
+  --st-r-msg: 18px;
+  --st-r-panel: 20px;
+
+  /* ---------- the surface contract ----------
+     A surface is an opaque tonal step closed by one crisp 1px hairline. The names stay because every
+     sheet reads them; each answers to a flat value from the scheme ladder below. */
+  --st-glass-edge: #1c1c1c;
+  --st-glass-sheen: none;
+  --st-glass-depth: none;
+  --st-glow-rgb: 255, 255, 255;
+  --st-glow-alpha: 0;
+  --st-glow-size: 0px;
+  --st-glow: none;
+  --st-btn-facet: none;
+  --st-btn-shadow-rgb: 0, 0, 0;
+  --st-btn-shadow-alpha: 0;
+  --st-btn-shadow-y: 0px;
+  --st-btn-shadow-blur: 0px;
+  --st-btn-shadow: none;
+  /* Numbers, timers and metrics share one numeric axis, so a value never nudges its neighbours. */
+  --st-numeric: tabular-nums;
+
+  /* The window band is one row, 48px tall; the canvas is the theme's own background. */
+  --st-header-h: 48px;
+  --st-chat-canvas: var(--st-bg);
+
+  --st-font-chat: var(--st-font-sans);
+  --st-font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, "Courier New", monospace;
+
+  /* The workstation geometry, named once: the rail, the inspector and the page grid. layout.css reads
+     these; no component sheet writes a pane width of its own. */
+  --st-rail-w: 240px;
+  --st-inspector-w: 320px;
+  --st-page-max: 960px;
+  --st-card-max: 780px;
+}
+
+/* The document's face, declared once. Inter is the default; Open Sans lands when the person chooses
+   it in App settings -> Appearance. Headings sit on a tight tracking step. */
+html[data-unstrata-v2] body {
+  font-family: var(--st-font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+html[data-unstrata-v2] h1,
+html[data-unstrata-v2] h2,
+html[data-unstrata-v2] h3 {
+  letter-spacing: -0.015em;
+}
+
+/* A control answers a press while it also changes colour: the press stays the fast one, so a toggle
+   still moves quickly even inside a paint window. */
+html[data-unstrata-v2].theme-switching button,
+html[data-unstrata-v2].theme-switching input,
+html[data-unstrata-v2].theme-switching select,
+html[data-unstrata-v2].theme-switching .nav__item,
+html[data-unstrata-v2].theme-switching .glass-dial__item {
+  transition:
+    background-color var(--st-dur-switch) var(--st-ease),
+    color var(--st-dur-switch) var(--st-ease),
+    border-color var(--st-dur-switch) var(--st-ease),
+    transform var(--st-dur-toggle) var(--st-ease);
+}
+
+/* A plate that arrives, and a plate that leaves. One pair of keyframes serves every arrival on this
+   page; the sheet that owns the element adds the class. */
+html[data-unstrata-v2] .fade-in {
+  animation: unstrata-fade-in var(--st-dur-in) var(--st-ease) both;
+}
+html[data-unstrata-v2] .fade-out {
+  animation: unstrata-fade-out var(--st-dur-out) var(--st-ease) both;
+}
+@keyframes unstrata-fade-in {
+  from { opacity: 0; transform: translate3d(0, var(--st-step), 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+@keyframes unstrata-fade-out {
+  from { opacity: 1; transform: translate3d(0, 0, 0); }
+  to { opacity: 0; transform: translate3d(0, var(--st-step), 0); }
+}
+
+/* A block that opens by height: the row ladder, not a measured pixel height. A collapsed block is a
+   row of 0fr, an open one is 1fr, and the child keeps its own height inside the row. */
+html[data-unstrata-v2] .st-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows var(--st-dur-in) var(--st-ease);
+}
+html[data-unstrata-v2] .st-collapse[data-open="true"] {
+  grid-template-rows: 1fr;
+}
+html[data-unstrata-v2] .st-collapse > * {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* A reader who asked for no motion gets no motion: arrivals land at once and nothing is hidden, only
+   eased away. */
+@media (prefers-reduced-motion: reduce) {
+  /* One central override: every token-based duration and distance collapses, so each rule that
+     reads a motion token quietens without carrying a media query of its own. */
+  html[data-unstrata-v2] {
+    --st-dur: 0.01s;
+    --st-dur-in: 0.01s;
+    --st-dur-out: 0.01s;
+    --st-dur-switch: 0.01s;
+    --st-dur-toggle: 0.01s;
+    --st-dur-fast: 0.01s;
+    --st-dur-normal: 0.01s;
+    --st-dur-slow: 0.01s;
+    --st-step: 0px;
+  }
+  html[data-unstrata-v2] .fade-in,
+  html[data-unstrata-v2] .fade-out {
+    animation: none;
+  }
+  /* A reader who asked for no motion gets no motion anywhere: every surface a scheme change repaints
+     lands at once. Controls above keep their fast switch transition shape; this zeroes the duration. */
+  html[data-unstrata-v2].theme-switching body, html[data-unstrata-v2].theme-switching .app, html[data-unstrata-v2].theme-switching .nav, html[data-unstrata-v2].theme-switching .nav__top, html[data-unstrata-v2].theme-switching .main, html[data-unstrata-v2].theme-switching .main__body, html[data-unstrata-v2].theme-switching .main__head, html[data-unstrata-v2].theme-switching .settings-plate, html[data-unstrata-v2].theme-switching .st-bubble, html[data-unstrata-v2].theme-switching .unstrata-runpanel, html[data-unstrata-v2].theme-switching .unstrata-logdrawer, html[data-unstrata-v2].theme-switching .unstrata-agents, html[data-unstrata-v2].theme-switching .unstrata-search, html[data-unstrata-v2].theme-switching .unstrata-palette-pop, html[data-unstrata-v2].theme-switching .monitor-kpi, html[data-unstrata-v2].theme-switching .monitor-panel, html[data-unstrata-v2].theme-switching .monitor-chart__line, html[data-unstrata-v2].theme-switching .monitor-arc__fill, html[data-unstrata-v2].theme-switching .monitor-logs__body, html[data-unstrata-v2].theme-switching .skill-row, html[data-unstrata-v2].theme-switching .task-row, html[data-unstrata-v2].theme-switching .settings-dialog, html[data-unstrata-v2].theme-switching .chat-start, html[data-unstrata-v2].theme-switching .st-code__bar, html[data-unstrata-v2].theme-switching .unstrata-composer-note, html[data-unstrata-v2].theme-switching button, html[data-unstrata-v2].theme-switching input, html[data-unstrata-v2].theme-switching select, html[data-unstrata-v2].theme-switching .nav__item, html[data-unstrata-v2].theme-switching .glass-dial__item {
+    transition-duration: 0ms;
+  }
+  html[data-unstrata-v2] .st-collapse {
+    transition-duration: 0ms;
+  }
+  html[data-unstrata-v2] .unstrata-answer__thinking-head > svg:first-child {
+    animation: none;
+  }
+}
+
+/* ---------- the scheme contract ----------
+   Dark is a pure #000000 canvas and rail under a #090909..#111111 step ladder; light is the clean
+   inversion. ./theme.js moves the root between the two blocks and paints nothing else inline, so this
+   file is the whole story of what the window looks like. The blocks carry the shell scope so they
+   outrank the dark fallback the token block above declares. */
+:root {
+  /* One solid canvas. The header band is the canvas itself. */
+  --st-bg-base: var(--st-bg);
+  --st-bg-top: var(--st-bg);
+}
+
+/* The shell fallback: the dark ladder a window paints before ./theme.js has landed. It sits BEFORE the
+   two scheme blocks on purpose: it shares their specificity (`html[data-unstrata-v2]` plus one
+   attribute), so source order decides the tie - placed last it outranked `[data-theme="light"]` and
+   pinned every --glass-* surface and --text-* token to the dark ladder in Light mode, which is how the
+   settings rail, the notes plates and the row menus came back pitch black under light ink. Placed
+   first, a scheme block always answers once the root carries its attribute, and the document's own
+   `data-theme="dark"` opening attribute still paints the dark canvas before the engine lands. */
+html[data-unstrata-v2][data-shell-phase="6c"] {
+  --bg-canvas: #000000;
+  --glass-pane-bg: #000000;
+  --glass-card-bg: #0c0c0c;
+  --glass-pill-bg: #141414;
+  --glass-border: #1c1c1c;
+  --glass-sheet-bg: #0a0a0a;
+  --glass-blur: 0px;
+  --text-primary: #f4f4f4;
+  --text-muted: #8e8e8e;
+  --accent-white: #ffffff;
+}
+
+html[data-unstrata-v2][data-theme="dark"] {
+  /* The pure black canvas and rail. */
+  --bg-canvas: #000000;
+  --st-bg: #000000;
+  --st-bg-base: #000000;
+  --st-bg-top: #000000;
+  --st-rail: #000000;
+  /* The step ladder: canvas, then the raised steps a card, a code block and an input sit on. */
+  --st-surface: #000000;
+  --st-surface-2: #090909;
+  --st-surface-3: #111111;
+  --st-surface-hover: #141414;
+  --st-surface-active: #141414;
+  --st-hover: var(--st-surface-hover);
+  --st-active: var(--st-surface-active);
+  --st-pill: #141414;
+  --st-code-bg: #0a0a0a;
+  --st-code-ink: #f4f4f4;
+  /* The ink ladder: primary, its soft step, secondary metadata, muted labels. */
+  --st-ink: #f4f4f4;
+  --st-ink-soft: #d4d4d4;
+  --st-ink-muted: #8e8e8e;
+  --st-icon: #f4f4f4;
+  --st-dim: #5c5c5c;
+  --st-dim-2: #6a6a6a;
+  /* The hairline: the structural border tone, a softer step, and the active or focused contour. */
+  --st-line: #1c1c1c;
+  --st-line-soft: #141414;
+  --st-line-strong: #333333;
+  /* The slider rail and bead: a neutral unfilled track and a high-contrast circular bead - the two
+     tones a rounded pill slider is drawn with in this scheme, both strictly achromatic. */
+  --st-track-rail: #262626;
+  --st-thumb: #ffffff;
+  /* The primary CTA: crisp monochrome white fill with black ink. */
+  --st-accent: #ffffff;
+  --st-accent-hover: #e5e5e5;
+  --st-accent-ink: #000000;
+  --st-accent-text: #ffffff;
+  --st-accent-tint: #161616;
+  --st-accent-rgb: 255, 255, 255;
+  --st-accent-surface: #161616;
+  --st-focus: #333333;
+  --st-bg-rgb: 0, 0, 0;
+  --st-surface-rgb: 0, 0, 0;
+  --st-surface-2-rgb: 9, 9, 9;
+  --st-glass-alpha: 1;
+  --st-glass-bg: #000000;
+  /* A nested plate: a card, a bubble or a row inside a panel. */
+  --st-plate: #0c0c0c;
+  --st-glass-line: #1c1c1c;
+  --st-glass-shadow: none;
+  --st-glass-blur: 0px;
+  /* The runtime state ladder stays monochrome: states separate by luminance, not by hue. */
+  --st-info: #ffffff;
+  --st-success: #d4d4d4;
+  --st-warning: #a3a3a3;
+  --st-warning-text: #b45309;
+  --st-danger: #ffffff;
+  --st-idle: #a3a3a3;
+  --st-busy: #d4d4d4;
+  --st-thinking: #a3a3a3;
+  --st-ok-bg: #161616;
+  --st-ok-ink: #ffffff;
+  --st-warn-bg: #262626;
+  --st-warn-ink: #ffffff;
+  --st-err-bg: #262626;
+  --st-err-ink: #ffffff;
+  --st-shadow-color: 0, 0, 0;
+  --st-info-ink: #000000;
+  --st-success-ink: #000000;
+  --st-warn: #a3a3a3;
+  --st-warn-ink: #000000;
+  --st-warn-tint: #161616;
+  --st-danger-ink: #000000;
+  --st-danger-tint: #161616;
+  --st-success-tint: #161616;
+  --st-btn-facet: none;
+  --st-anim-dur: 0.18s;
+  /* The shell plates: opaque canvas, raised card, hairline, and the inspector's own darker step. */
+  --glass-pane-bg: #000000;
+  --glass-card-bg: #0c0c0c;
+  --glass-pill-bg: #141414;
+  --glass-border: #1c1c1c;
+  --glass-sheet-bg: #0a0a0a;
+  --glass-blur: 0px;
+  --st-inspector-bg: #050505;
+  --st-inspector-line: #1c1c1c;
+  --st-composer-line: #222222;
+  --st-composer-bg: #0c0c0c;
+  --text-primary: #f4f4f4;
+  --text-muted: #8e8e8e;
+  --accent-white: #ffffff;
+  /* The bubble tones (Night Stage A): the question is a flat solid step - one opaque tonal card,
+     no gradient, #161616 on the dark canvas with its line one step brighter. The answer paints
+     nothing at all: the assistant bubble is borderless on the canvas, and the -a rungs stay only as
+     the declared ladder the gates and the palettes read. */
+  --st-bubble-a: #181818;
+  --st-bubble-a-top: #131313;
+  --st-bubble-a-line: #1e1e1e;
+  --st-bubble-u: #161616;
+  --st-bubble-u-top: #161616;
+  --st-bubble-u-line: #222222;
+  /* The walked route's filled pill: a soft lift of the canvas under one brighter hairline. */
+  --st-nav-active: rgba(255, 255, 255, 0.08);
+  --st-nav-active-line: rgba(255, 255, 255, 0.16);
+}
+
+html[data-unstrata-v2][data-theme="light"] {
+  /* The clean white canvas and rail. */
+  --bg-canvas: #ffffff;
+  --st-bg: #ffffff;
+  --st-bg-base: #ffffff;
+  --st-bg-top: #ffffff;
+  --st-rail: #ffffff;
+  /* The step ladder: white canvas, then the #f7f7f7 family a card, a code block and an input sit on. */
+  --st-surface: #ffffff;
+  --st-surface-2: #f7f7f7;
+  --st-surface-3: #efefef;
+  --st-surface-hover: #ececec;
+  --st-surface-active: #ececec;
+  --st-hover: var(--st-surface-hover);
+  --st-active: var(--st-surface-active);
+  --st-pill: #ececec;
+  --st-code-bg: #f7f7f7;
+  --st-code-ink: #111111;
+  /* The ink ladder: crisp #111111 primary and the greys it steps down to. The muted step sits at
+     #686868, the darkest rung that still reads as metadata: it holds WCAG AA 4.5:1 on the #ececec
+     pill the lifted surfaces paint, where #6e6e6e measured 4.32. */
+  --st-ink: #111111;
+  --st-ink-soft: #262626;
+  --st-ink-muted: #686868;
+  --st-icon: #111111;
+  --st-dim: #6e6e6e;
+  --st-dim-2: #8e8e8e;
+  /* The hairline: #e2e2e2 structural, a softer step, and the active contour. */
+  --st-line: #e2e2e2;
+  --st-line-soft: #ececec;
+  --st-line-strong: #c9c9c9;
+  /* The slider rail and bead: the neutral unfilled track and the high-contrast circular bead of this
+     scheme, both strictly achromatic. */
+  --st-track-rail: #dcdcdc;
+  --st-thumb: #111111;
+  /* The primary CTA: crisp monochrome black fill with white ink. */
+  --st-accent: #000000;
+  --st-accent-hover: #262626;
+  --st-accent-ink: #ffffff;
+  --st-accent-text: #000000;
+  --st-accent-tint: #f2f2f2;
+  --st-accent-rgb: 0, 0, 0;
+  --st-accent-surface: #f2f2f2;
+  --st-focus: #111111;
+  --st-bg-rgb: 255, 255, 255;
+  --st-surface-rgb: 255, 255, 255;
+  --st-surface-2-rgb: 247, 247, 247;
+  --st-glass-alpha: 1;
+  --st-glass-bg: #ffffff;
+  --st-plate: #f7f7f7;
+  --st-glass-line: #e2e2e2;
+  --st-glass-shadow: none;
+  --st-glass-blur: 0px;
+  --st-info: #111111;
+  --st-success: #404040;
+  --st-warning: #525252;
+  --st-warning-text: #525252;
+  --st-danger: #111111;
+  --st-idle: #525252;
+  --st-busy: #404040;
+  --st-thinking: #525252;
+  --st-ok-bg: #f2f2f2;
+  --st-ok-ink: #111111;
+  --st-warn-bg: #efefef;
+  --st-warn-ink: #111111;
+  --st-err-bg: #efefef;
+  --st-err-ink: #111111;
+  --st-shadow-color: 0, 0, 0;
+  --st-info-ink: #ffffff;
+  --st-success-ink: #ffffff;
+  --st-warn: #525252;
+  --st-warn-ink: #ffffff;
+  --st-warn-tint: #efefef;
+  --st-danger-ink: #ffffff;
+  --st-danger-tint: #efefef;
+  --st-success-tint: #f2f2f2;
+  --st-btn-facet: none;
+  --st-anim-dur: 0.18s;
+  --glass-pane-bg: #ffffff;
+  --glass-card-bg: #f7f7f7;
+  --glass-pill-bg: #ececec;
+  --glass-border: #e2e2e2;
+  --glass-sheet-bg: #ffffff;
+  --glass-blur: 0px;
+  --st-inspector-bg: #f7f7f7;
+  --st-inspector-line: #e2e2e2;
+  --st-composer-line: #e2e2e2;
+  --st-composer-bg: #ffffff;
+  --text-primary: #111111;
+  --text-muted: #686868;
+  --accent-white: #000000;
+  /* The edge token the bubble, the switch shelves and the sidebar gauge read: the light scheme's own
+     soft hairline, never the dark ladder's #1c1c1c (the gauge card used to wear a near-black frame
+     on the white canvas). */
+  --st-glass-edge: #e2e2e2;
+  /* The bubble tones (Night Stage A): the question is a flat solid #efefef step on the white
+     canvas, no gradient; the answer paints nothing - the assistant bubble is borderless. */
+  --st-bubble-a: #ededed;
+  --st-bubble-a-top: #dcdcdc;
+  --st-bubble-a-line: var(--st-line);
+  --st-bubble-u: #efefef;
+  --st-bubble-u-top: #efefef;
+  --st-bubble-u-line: #e0e0e0;
+  /* The walked route's filled pill: a soft lift of the canvas under one brighter hairline. */
+  --st-nav-active: rgba(255, 255, 255, 0.08);
+  --st-nav-active-line: rgba(255, 255, 255, 0.16);
+}
+
+
+/* ---------- control-layer color tokens ----------
+   The final control sheet reads these values instead of owning hex literals. */
+:root {
+  --st-control-primary-bg: #f4f4f4;
+  --st-control-primary-ink: #000000;
+  --st-control-primary-hover-bg: #dcdcdc;
+  --st-control-light-primary-bg: #111111;
+  --st-control-light-primary-ink: #ffffff;
+  --st-control-light-primary-hover-bg: #2a2a2a;
+  --st-control-disabled-dark-bg: #1a1a1a;
+  --st-control-disabled-dark-ink: #555555;
+  --st-control-disabled-light-bg: #e5e5e5;
+  --st-control-disabled-light-ink: #555555;
+  --st-control-disabled-bg: #5c5c5c;
+  --st-control-disabled-ink: #0a0a0a;
+  --st-control-secondary-border: #262626;
+  --st-control-secondary-bg: #121212;
+  --st-control-secondary-ink: #f4f4f4;
+  --st-control-secondary-hover-bg: #1c1c1c;
+  --st-control-secondary-hover-border: #3a3a3a;
+  --st-control-light-secondary-bg: #f2f2f2;
+  --st-control-light-secondary-border: #dcdcdc;
+  --st-control-light-secondary-ink: #111111;
+  --st-control-light-secondary-hover-bg: #ececec;
+  --st-control-light-secondary-hover-border: #c9c9c9;
+  --st-control-icon-ink: #8e8e8e;
+  --st-control-icon-hover-bg: #161616;
+  --st-control-icon-hover-ink: #f4f4f4;
+  --st-control-light-icon-hover-bg: #ededed;
+  --st-control-light-icon-hover-ink: #111111;
+  --st-control-field-border: #242424;
+  --st-control-field-bg: #0b0b0b;
+  --st-control-field-ink: #f4f4f4;
+  --st-control-field-focus-border: #4a4a4a;
+  --st-control-light-field-bg: #f7f7f7;
+  --st-control-light-field-border: #dcdcdc;
+  --st-control-light-field-ink: #111111;
+  --st-control-light-field-focus-border: #b0b0b0;
+  --st-control-card-bg: #0a0a0a;
+  --st-control-card-border: #202020;
+  --st-control-light-card-bg: #f6f6f6;
+  --st-control-light-card-border: #e2e2e2;
+  --st-control-engine-bar-border: #222222;
+  --st-control-engine-bar-bg: #0a0a0a;
+  --st-control-engine-bar-ink: #f4f4f4;
+  --st-control-light-engine-bar-bg: #f5f5f5;
+  --st-control-light-engine-bar-border: #dcdcdc;
+  --st-control-light-engine-bar-ink: #111111;
+  --st-control-delete-border: #3a3a3a;
+  --st-control-light-delete-border: #b4b4b4;
+}
+
+/* ---------- the studio retired its five extra palettes (Night Stage C) ----------
+   Graphite, Warm Paper, Emerald, Amber and Nordic Ice are gone from this sheet, from ./theme.js and
+   from the host preference band. The release keeps the two strictly achromatic ladders above:
+   OLED Black on a #000000 canvas and Pure White on a #ffffff canvas, both R == G == B end to end.
+   A window that stored a retired id migrates on read - in ./boot/first-paint.js, in ./theme.js and
+   in the host preference door - onto the side it lived in, so no preference is ever dropped and no
+   first frame ever paints a colour this sheet no longer declares. */
+

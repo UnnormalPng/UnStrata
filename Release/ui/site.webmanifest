@@ -1,0 +1,30 @@
+{
+    "name":  "UnStrata",
+    "short_name":  "UnStrata",
+    "icons":  [
+                  {
+                      "src":  "./favicon-48.png",
+                      "sizes":  "48x48",
+                      "type":  "image/png",
+                      "purpose":  "any"
+                  },
+                  {
+                      "src":  "./apple-touch-icon.png",
+                      "sizes":  "180x180",
+                      "type":  "image/png",
+                      "purpose":  "any"
+                  },
+                  {
+                      "src":  "./brand/logo.png",
+                      "sizes":  "1000x1000",
+                      "type":  "image/png",
+                      "purpose":  "any"
+                  }
+              ],
+    "theme_color":  "#0e1113",
+    "background_color":  "#0e1113",
+    "display":  "standalone",
+    "id":  "/",
+    "start_url":  "/#/chat",
+    "scope":  "/"
+}

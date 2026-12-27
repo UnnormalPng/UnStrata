@@ -1,0 +1,33 @@
+{
+  "id": "espresso",
+  "name": "Espresso",
+  "base": "dark",
+  "readonly": true,
+  "note": "Coffee canvas, cream ink, one copper accent, warm hairlines. The ambient layer is a lava lamp: six amber and caramel drops pour through roast brown on a fast 14s clock, crossing corner to corner at 0.42-0.58 alpha, and hold still while the model answers. Panels sit at 0.58 surface alpha and 16px blur.",
+  "colors": {
+    "bg": "#0d0b0a",
+    "accent": "#9b6d54",
+    "surface": "#1e1a17",
+    "surface2": "#26211d",
+    "ink": "#e6e1df",
+    "line": "#2d2825"
+  },
+  "glass": {
+    "blur_px": 16,
+    "surface_alpha": 0.58
+  },
+  "ambient": {
+    "mode": "live",
+    "speed_sec": 14,
+    "intensity": 100,
+    "pause_on_infer": true,
+    "gradients": [
+      { "color": "#c8874a", "x": 16.0, "y": 20.0, "size": 104.0, "alpha": 0.54 },
+      { "color": "#a4663c", "x": 76.0, "y": 70.0, "size": 116.0, "alpha": 0.48 },
+      { "color": "#e0a56b", "x": 46.0, "y": 118.0, "size": 134.0, "alpha": 0.42 },
+      { "color": "#6b4a2f", "x": 8.0, "y": 92.0, "size": 90.0, "alpha": 0.50 },
+      { "color": "#8f5a38", "x": 90.0, "y": 26.0, "size": 82.0, "alpha": 0.58 },
+      { "color": "#d3935c", "x": 58.0, "y": 48.0, "size": 70.0, "alpha": 0.46 }
+    ]
+  }
+}

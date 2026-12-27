@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"UnStrata_V2 window: the UI is served by this app's own local port 127.0.0.1:47931. No remote host, no official bundle address.","remote":{"urls":["http://127.0.0.1:47931/*"]},"local":true,"windows":["main"],"permissions":["core:default"]}}

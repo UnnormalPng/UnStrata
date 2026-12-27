@@ -1,0 +1,5 @@
+[build]
+# A heavy model is resident (32 GB RAM, RTX 4060 Ti 16 GB VRAM), so rustc must never fan out.
+# jobs = 2 is the ceiling for every cargo invocation in this tree; src-tauri/.cargo/config.toml
+# repeats it for builds started inside src-tauri. CARGO_BUILD_JOBS=2 (-j 2) is passed explicitly too.
+jobs = 2

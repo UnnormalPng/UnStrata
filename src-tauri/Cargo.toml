@@ -1,0 +1,65 @@
+[package]
+name = "unstrata_v2"
+version = "2.1.0"
+description = "UnStrata_V2: a light WebView2 window that never loads weights on its own. Opens as a notepad (0 ms, no VRAM), listens on 127.0.0.1:47931, raises the engine only when the user presses Start Engine."
+edition = "2021"
+rust-version = "1.78"
+# Metadata only (no dependency change): the repo ships the MPL-2.0 LICENSE; see LICENSE and README.
+license = "MPL-2.0"
+
+[build-dependencies]
+# `codegen` runs the Tauri context generation inside the build script (while the font files are stashed
+# out of the frontendDist), so no `.ttf` / `.woff2` face is embedded into the binary. It only enables
+# `tauri-codegen` and `quote`, both already present in the dependency tree - no new crate.
+tauri-build = { version = "2", features = ["codegen"] }
+
+[dependencies]
+# The dependency set is deliberately the same as the closed V1 bundle, so the copied
+# dependency artifacts under target/ are reused and a rebuild does not recompile the world.
+tauri = { version = "2", features = ["tray-icon", "image-ico"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "process", "io-util", "time", "sync", "macros"] }
+# The `blocking` feature is enabled so the engine updater can download channel archives from a
+# spawn_blocking thread (the UI install button). It is an existing reqwest feature - no new crate.
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "blocking"] }
+futures = "0.3"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto"] }
+http-body-util = "0.1"
+# The `http` crate is not declared. Nothing in this source names a bare `http::` type: the request and
+# response types come from `hyper`, and hyper carries `http` as its own transitive dependency, so the
+# version Cargo.lock pins is unchanged by dropping this line - one less crate to audit and patch.
+# The UI port is bound through socket2 so SO_REUSEADDR is declared before bind(). tokio already
+# carries this crate, so the version below is the one Cargo.lock pins; nothing new is fetched.
+socket2 = "0.6"
+# Document extraction is native now (POST /api/extract reads DOCX and XLSX as ZIP archives). The
+# deflate stream is unpacked by flate2 with its pure-Rust backend - no zlib DLL is loaded, and the
+# version below is the one Cargo.lock already pins as a transitive dependency, so nothing new is
+# fetched and the cached sources under target/ are reused.
+flate2 = "1.1.10"
+
+# Stage 9.5b: the test-only mock engine. An example target is never built by `cargo build` and is
+# never copied into Release\; it exists so the in-crate integration test can raise a real process
+# through the real Win32 spawn + Job Object pipeline and talk real TCP + SSE to it. Std only, no
+# crates - see the file's own header for the contract it mirrors and the drift guard that protects
+# its flag vocabulary.
+[[example]]
+name = "mock_llama_server"
+path = "examples/mock_llama_server.rs"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+# unwind, not abort: a panic inside one request must end that request, not the whole window.
+# The app stays open and reports Offline/Stopped instead of dying with a foreign process.
+panic = "unwind"
+strip = true
+
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+strip = false

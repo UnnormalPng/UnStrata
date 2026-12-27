@@ -1,0 +1,5 @@
+[build]
+# A heavy model is resident (32 GB RAM, RTX 4060 Ti 16 GB VRAM), so rustc must never fan out.
+# Two jobs is the ceiling for every cargo invocation from this directory; the repo root carries
+# the same setting so a build started from the project root behaves identically.
+jobs = 2

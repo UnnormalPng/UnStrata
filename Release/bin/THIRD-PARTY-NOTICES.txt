@@ -1,0 +1,29 @@
+Third-party binaries shipped in this folder
+===========================================
+
+UnStrata_V2 is licensed under MPL-2.0 (see the repository LICENSE).
+The executables and DLLs in this folder are NOT UnStrata code. Each keeps its own upstream license,
+which is named below. The full license text of each project ships with that project's source and is
+available from the listed upstream repository.
+
+rg.exe
+  Project : ripgrep
+  Upstream: https://github.com/BurntSushi/ripgrep
+  License : MIT or Unlicense, at your option (upstream offers both)
+
+
+whisper-cli.exe, whisper.dll
+  Project : whisper.cpp
+  Upstream: https://github.com/ggerganov/whisper.cpp
+  License : MIT
+
+ggml.dll, ggml-base.dll and the ggml-cpu-*.dll backend set
+  Project : ggml (tensor library, CPU backends built for several x86 microarchitecture levels)
+  Upstream: https://github.com/ggml-org/ggml (also developed inside llama.cpp:
+            https://github.com/ggml-org/llama.cpp)
+  License : MIT
+
+Note on Release/python: the bundled Python distribution and every package under
+Release/python/Lib/site-packages keep their own licenses, which ship beside them in that tree
+(dist-info/licenses or a LICENSE file of the package). Nothing in this folder and nothing in the
+bundled interpreter is relicensed by the UnStrata license.

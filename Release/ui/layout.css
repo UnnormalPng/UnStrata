@@ -1,0 +1,170 @@
+/* layout.css - layer 2 of 3: the geometry authority, linked last.
+   The rigid three-pane workstation lives here and nowhere else: the 240px rail, the fluid stage with
+   its 780px reading column, the 320px inspector, the 48px header band and the page grid every
+   full-screen view shares. One geometry owner means no pane width is decided twice, and the docked
+   pane recipe (flat canvas, one hairline, no floating gaps) is stated once instead of being argued
+   between five prototype sheets. Every colour reads a token from tokens.css; nothing here writes a
+   hex of its own, declares no backdrop-filter and no !important. */
+
+/* ---------- 1. the workstation frame: docked panes, not floating cards ----------
+   The app layer is the window: no outer gap, no corner on a pane, one hairline between the panes.
+   The rail and the inspector are full-height columns; the stage between them is the canvas. */
+html[data-unstrata-v2] .app {
+  padding: 0;
+  gap: 0;
+  grid-template-columns: var(--st-rail-w) minmax(0, 1fr) 0px;
+}
+/* The theme-scoped rules in components.css carry two attributes, so the dock recipe names the
+   theme too: one specificity step up, and the geometry authority stays the last word. */
+html[data-unstrata-v2][data-theme] .app > .nav {
+  background: var(--st-rail);
+  border: none;
+  border-right: 1px solid var(--st-line);
+  border-radius: 0;
+}
+html[data-unstrata-v2][data-theme] .app > .main {
+  background: var(--st-bg);
+  border: none;
+  border-radius: 0;
+}
+html[data-unstrata-v2][data-theme] .app > .unstrata-runpanel {
+  background: var(--st-inspector-bg);
+  border: none;
+  border-left: 1px solid var(--st-inspector-line);
+  border-radius: 0;
+}
+/* The inspector track is 320px at rest: the drawing's own figure, capped against the window so a
+   narrow screen keeps the stage alive. */
+html[data-unstrata-v2][data-unstrata-drawer="open"] .app {
+  grid-template-columns:
+    var(--st-rail-w)
+    minmax(0, 1fr)
+    minmax(280px, min(var(--unstrata-drawer-w, 320px), 40vw));
+}
+html[data-unstrata-v2][data-unstrata-rail="true"][data-unstrata-drawer="open"] .app {
+  grid-template-columns:
+    54px
+    minmax(0, 1fr)
+    minmax(280px, min(var(--unstrata-drawer-w, 320px), 40vw));
+}
+@media (max-width: 900px) {
+  html[data-unstrata-v2][data-unstrata-drawer="open"] .app {
+    grid-template-columns: var(--st-rail-w) minmax(0, 1fr);
+  }
+  html[data-unstrata-v2][data-unstrata-rail="true"][data-unstrata-drawer="open"] .app {
+    grid-template-columns: 54px minmax(0, 1fr);
+  }
+}
+
+/* ---------- 2. the rail: wordmark, history, flat nav, telemetry footer ----------
+   The rail is the canvas colour end to end. The history list truncates on one line and its edge
+   veil dims at 60 percent (components.css, the EDGE DIM block) - never dissolving to nothing. */
+html[data-unstrata-v2] .nav__top {
+  background: transparent;
+}
+html[data-unstrata-v2] .nav__scroll {
+  min-height: 0;
+}
+html[data-unstrata-v2] .nav__item {
+  border-radius: var(--st-r-sm);
+}
+html[data-unstrata-v2] .nav__item[aria-current="true"],
+html[data-unstrata-v2] .nav__item.is-active {
+  background: var(--st-pill);
+  color: var(--st-ink);
+}
+html[data-unstrata-v2] .nav__chat,
+html[data-unstrata-v2] .nav__chat__title {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+html[data-unstrata-v2] .nav__gauge__value,
+html[data-unstrata-v2] .unstrata-telemetry__value {
+  font-variant-numeric: var(--st-numeric);
+}
+
+/* ---------- 3. the stage: one 48px header band and one reading column ---------- */
+html[data-unstrata-v2] .main__head {
+  min-height: var(--st-header-h);
+  background: var(--st-bg);
+  border-bottom: 1px solid var(--st-line);
+}
+html[data-unstrata-v2] .st-chat__scroll,
+html[data-unstrata-v2] .main__body {
+  background: var(--st-bg);
+}
+/* The transcript column and the composer share one measure, so the two never disagree by a pixel. */
+html[data-unstrata-v2] .st-messages,
+html[data-unstrata-v2] .st-composer {
+  max-width: var(--st-chat-measure);
+  margin-inline: auto;
+  width: 100%;
+}
+/* Symmetric bubbles: one padding recipe, fluid width under the measure, and wrapping that breaks a
+   long word only when it must - Cyrillic and CJK wrap cleanly, a code line scrolls inside its plate. */
+html[data-unstrata-v2] .st-bubble {
+  padding: 12px 16px;
+  max-width: min(82%, var(--st-chat-measure));
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+html[data-unstrata-v2] .st-bubble > :first-child {
+  margin-top: 0;
+}
+html[data-unstrata-v2] .st-bubble > :last-child {
+  margin-bottom: 0;
+}
+html[data-unstrata-v2] .st-msg--user .st-bubble,
+html[data-unstrata-v2] .st-msg--assistant .st-bubble {
+  padding: 12px 16px;
+}
+/* The composer dock: one hairline container on its own surface step, the send door crisp monochrome. */
+html[data-unstrata-v2] .st-composer {
+  border: 1px solid var(--st-composer-line);
+  background: var(--st-composer-bg);
+}
+html[data-unstrata-v2] .st-btn--primary,
+html[data-unstrata-v2] .composer-send,
+html[data-unstrata-v2] .nav-new {
+  background: var(--st-accent);
+  color: var(--st-accent-ink);
+  border-color: var(--st-accent);
+}
+/* Every figure on the page sits on the tabular axis: a streaming number never nudges its neighbours. */
+html[data-unstrata-v2] .st-msg__meta,
+html[data-unstrata-v2] .st-msg__time,
+html[data-unstrata-v2] .monitor-kpi__value,
+html[data-unstrata-v2] .monitor-arc__value,
+html[data-unstrata-v2] .unstrata-run__model__chip,
+html[data-unstrata-v2] .st-prim-field__number,
+html[data-unstrata-v2] .st-prim-field__unit {
+  font-variant-numeric: var(--st-numeric);
+}
+
+/* ---------- 4. the page grid: every full-screen view shares one measure ----------
+   Models, Monitor, Skills, Tasks, Notes and App settings all read as the same workstation: one
+   centered column under the 960px page cap, cards under the 780px card cap, the same hairline. */
+/* UI Overhaul 2: Models and Skills left this shared cap - the Models grid reads at 1200px and the
+   Skills list at 820px, each with its own rule in components.css. Keeping them in this list would
+   win the tie at the 960px page cap and crush both measures back down. */
+html[data-unstrata-v2] .monitor-stack,
+html[data-unstrata-v2] .task-tree,
+html[data-unstrata-v2] .notes__stage,
+html[data-unstrata-v2] .settings-dialog {
+  max-width: var(--st-page-max);
+  margin-inline: auto;
+  width: 100%;
+}
+html[data-unstrata-v2] .settings-section {
+  max-width: var(--st-card-max);
+  margin-inline: auto;
+  width: 100%;
+}
+html[data-unstrata-v2] .settings-plate,
+html[data-unstrata-v2] .glass-card,
+html[data-unstrata-v2] .monitor-panel,
+html[data-unstrata-v2] .unstrata-modelcard {
+  border-color: var(--st-line);
+  background: var(--st-plate);
+}

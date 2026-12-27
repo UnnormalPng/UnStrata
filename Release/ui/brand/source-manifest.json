@@ -1,0 +1,66 @@
+{
+    "source_root":  "Release/ui/brand/logo.png",
+    "note":  "Generated from UnStrata_V2 brand icon",
+    "files":  [
+                  {
+                      "source":  "ico/UnStrata_V2.ico",
+                      "source_sha256":  "64c715b515e74d2b5d95a8b0f711ce500eab8ffc7ca8675e295d561853263e39",
+                      "output":  "favicon.ico",
+                      "output_sha256":  "64c715b515e74d2b5d95a8b0f711ce500eab8ffc7ca8675e295d561853263e39"
+                  },
+                  {
+                      "source":  "brand/logo.png",
+                      "source_sha256":  "4076c45bf0d004cdd902290ac370f2793d3bab97f99025eae0f2dde674c54b4e",
+                      "output":  "favicon.svg",
+                      "output_sha256":  "98f1bfda00c5a508f785035f9dc8574641ebb3e39dd402267ec80fce061c2afd"
+                  },
+                  {
+                      "source":  "brand/logo.png",
+                      "source_sha256":  "4076c45bf0d004cdd902290ac370f2793d3bab97f99025eae0f2dde674c54b4e",
+                      "output":  "favicon-16.png",
+                      "output_sha256":  "7b8c1eacab18717cfcbb149e2e4bcff8880b39724223b78358d2aeda78329094"
+                  },
+                  {
+                      "source":  "brand/logo.png",
+                      "source_sha256":  "4076c45bf0d004cdd902290ac370f2793d3bab97f99025eae0f2dde674c54b4e",
+                      "output":  "favicon-32.png",
+                      "output_sha256":  "3c7ab43b298ca0da35bbf483a5b94a6628ff368cc916b7a366ed0923456a7d12"
+                  },
+                  {
+                      "source":  "brand/logo.png",
+                      "source_sha256":  "4076c45bf0d004cdd902290ac370f2793d3bab97f99025eae0f2dde674c54b4e",
+                      "output":  "favicon-48.png",
+                      "output_sha256":  "297d94dab2bf36788b059d1cae56a606feed9ccfe5696e8c7ed5397fd9252ab8"
+                  },
+                  {
+                      "source":  "brand/logo.png",
+                      "source_sha256":  "4076c45bf0d004cdd902290ac370f2793d3bab97f99025eae0f2dde674c54b4e",
+                      "output":  "favicon-dark-16.png",
+                      "output_sha256":  "7b8c1eacab18717cfcbb149e2e4bcff8880b39724223b78358d2aeda78329094"
+                  },
+                  {
+                      "source":  "brand/logo.png",
+                      "source_sha256":  "4076c45bf0d004cdd902290ac370f2793d3bab97f99025eae0f2dde674c54b4e",
+                      "output":  "favicon-dark-32.png",
+                      "output_sha256":  "3c7ab43b298ca0da35bbf483a5b94a6628ff368cc916b7a366ed0923456a7d12"
+                  },
+                  {
+                      "source":  "brand/logo.png",
+                      "source_sha256":  "4076c45bf0d004cdd902290ac370f2793d3bab97f99025eae0f2dde674c54b4e",
+                      "output":  "favicon-dark-48.png",
+                      "output_sha256":  "297d94dab2bf36788b059d1cae56a606feed9ccfe5696e8c7ed5397fd9252ab8"
+                  },
+                  {
+                      "source":  "brand/logo.png",
+                      "source_sha256":  "4076c45bf0d004cdd902290ac370f2793d3bab97f99025eae0f2dde674c54b4e",
+                      "output":  "apple-touch-icon.png",
+                      "output_sha256":  "a9ba7a82306315299f0124250b02cb7ec62e6732d22b47a44e70de2c28707b60"
+                  },
+                  {
+                      "source":  "brand/logo.png",
+                      "source_sha256":  "4076c45bf0d004cdd902290ac370f2793d3bab97f99025eae0f2dde674c54b4e",
+                      "output":  "site.webmanifest",
+                      "output_sha256":  "815212f153ab91e247c60ba3c3662bb194aa344e5629ade62f907c70f33bce63"
+                  }
+              ]
+}

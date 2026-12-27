@@ -1,0 +1,33 @@
+{
+  "id": "amoled-white",
+  "name": "Amoled White",
+  "base": "light",
+  "readonly": true,
+  "note": "Pure white window, near-black ink, one grey step for cards. A card is one step off the canvas, never a tinted plate. The ambient layer is pearl and smoke: six flows that darken the paper instead of lifting it, crossing on a calm 44s clock so the canvas never reads as a flat sheet under the glass.",
+  "colors": {
+    "bg": "#ffffff",
+    "accent": "#000000",
+    "surface": "#f7f7f7",
+    "surface2": "#efefef",
+    "ink": "#111111",
+    "line": "#d8d8d8"
+  },
+  "glass": {
+    "blur_px": 14,
+    "surface_alpha": 0.62
+  },
+  "ambient": {
+    "mode": "live",
+    "speed_sec": 44,
+    "intensity": 100,
+    "pause_on_infer": true,
+    "gradients": [
+      { "color": "#d9dee6", "x": 14.0, "y": 16.0, "size": 110.0, "alpha": 0.34 },
+      { "color": "#b6bfc9", "x": 80.0, "y": 76.0, "size": 120.0, "alpha": 0.30 },
+      { "color": "#e7ebf0", "x": 48.0, "y": 120.0, "size": 138.0, "alpha": 0.26 },
+      { "color": "#9aa4b0", "x": 10.0, "y": 88.0, "size": 86.0, "alpha": 0.32 },
+      { "color": "#cfd6de", "x": 68.0, "y": 28.0, "size": 72.0, "alpha": 0.36 },
+      { "color": "#aeb7c3", "x": 94.0, "y": 46.0, "size": 100.0, "alpha": 0.40 }
+    ]
+  }
+}

@@ -1,0 +1,49 @@
+Release/models/
+Release/engine/
+Release/python/
+# Shipped binaries and the app exe: built or downloaded at install time, never committed.
+Release/bin/
+Release/unstrata.exe
+src-tauri/target/
+Release/data/
+Release/data/webview_profile/
+Release/data/logs/
+Release/data/temp/
+Release/data/sidecar/
+Release/data/web_search.json
+Release/data/vision_proxy.json
+*.log
+*.tmp
+*.gguf
+*.bin
+*.pdb
+__pycache__/
+*.pyc
+# A swap of a shipped binary leaves the old copy beside it; neither belongs in Git.
+*.new
+*.old
+# Scratch a working pass leaves behind; it is never a shipped artifact.
+Workspace/
+try/
+# Live QA checklist for an audit pass; it lives on disk and never ships.
+QA_ROADMAP.md
+OVERNIGHT_SPEC.md
+# Phase 6 stage spec: it lives on disk beside the checklists and never ships in a commit.
+Phase_6.md
+Phase_7_Release_And_Hardening.md
+Phase_8_UI_Reference_Parity.md
+# Reference UI mockups: user reference material read by Stage 6G, never part of the shipped tree.
+prototype of ui/
+
+# Extra safety nets
+*.exe
+*.dll
+*.dpapi
+*.pem
+*.key
+.env
+.env.*
+*.db
+*.sqlite
+*.sqlite3
+*.zip

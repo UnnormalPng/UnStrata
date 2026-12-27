@@ -1,0 +1,18 @@
+Icon provenance for UnStrata_V2 (ASCII only)
+
+Source: the lucide icon set, version 1.73.0, ISC licence, taken from a local copy of the package.
+Geometry was exported from the package's ESM icon modules and written into sprite.svg as stroke-only
+symbols; the palette mark (i-theme) is lucide's `palette` geometry, its outline stroked and its four
+dots painted solid in the same ink.
+
+Contract:
+- Every symbol is declared with fill="none", stroke="currentColor", stroke-width 2, round caps
+  and round joins, so a glyph inherits the colour of whatever element carries it. Nothing here is
+  a raster, and nothing here paints a fixed black or white shape that would vanish on a dark canvas.
+- A mark that is meant to be solid carries its own fill="currentColor" on the element, so it follows
+  the ink of the control that hosts it rather than a hard-coded colour.
+- Symbol ids keep the names the compiled bundle asks for (i-<name>), so the bundle's own icon
+  component and the overlay layer resolve the same symbol.
+- Files are referenced as relative URLs (/icons/sprite.svg), through <svg><use href="...#i-name"/></svg>
+  or an inline <svg>. No glyph is loaded as an <img>, and no absolute path to a user folder is written
+  into the application code.
