@@ -35,7 +35,7 @@ pub use catalog::{catalog, display_path, library, model_paths_add, model_paths_r
 pub use storage::{
     atomic_write_file, delete_message, delete_schema, delete_instruction, edit_message, export_session, image_models, import_session, load_profile, load_instruction,
     load_schema, memories, memory_index, patch_session_meta, projects, projects_write, providers, rename_session, purge_stale_write_temps, save_memory,
-    save_schema, save_session, save_instruction, schemas, search, sessions, setup, skills, skill_names, skill_state, tasks,
+    install_skill_checked, save_schema, save_session, save_instruction, schemas, search, sessions, setup, skills, skill_folders, skill_meta_from_body, skill_names, skill_state, tasks,
     workspaces, instructions,
 };
 pub use telemetry::hardware_bundle;
@@ -1776,6 +1776,100 @@ pub(crate) fn agent_tools() -> Value {
                     },
                     "additionalProperties": false
                 }
+            },
+            {
+                "id": "install_skill",
+                "name": "Install Skill",
+                "kind": "builtin",
+                "category": "workspace",
+                "enabled": true,
+                "description": "Create or update a validated SKILL.md under Release\\data\\skills without bypassing skill_import_guard. Refused in Plan mode (read-only). Provide an ASCII name [a-zA-Z0-9_-] (1..64 chars), one-line description, trigger keywords, and concise Markdown body under 32 KiB; the host writes the header.",
+                "endpoint": "POST /api/skills",
+                "reply": "{\"status\": \"ok\", \"name\", \"note\"}",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "ASCII [a-zA-Z0-9_-] only, 1..64 chars, no dots, slashes or colons" },
+                        "description": { "type": "string", "description": "one-line summary indexed by the router" },
+                        "triggers": { "type": "array", "items": { "type": "string" }, "description": "short trigger words or phrases with no colons" },
+                        "body": { "type": "string", "description": "Markdown skill instructions under 32 KiB" }
+                    },
+                    "required": ["name", "description", "triggers", "body"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "id": "vault_manifest",
+                "name": "List Vault Notes",
+                "kind": "builtin",
+                "category": "workspace",
+                "enabled": true,
+                "description": "List all Markdown notes under Release\\data\\vault grouped by category, with byte size, token estimate, open task count and summary. Read-only.",
+                "endpoint": "POST /api/vault/manifest",
+                "reply": "{\"status\": \"ok\", \"categories\": [{\"name\", \"notes\", \"files\": [{\"name\", \"bytes\", \"tokens\", \"openTasks\", \"summary\"}]}], \"notes\", \"tokens\", \"openTasks\", \"folder\"}",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            },
+            {
+                "id": "vault_read",
+                "name": "Read Vault Note",
+                "kind": "builtin",
+                "category": "workspace",
+                "enabled": true,
+                "description": "Read one Markdown note from Release\\data\\vault by category and note name (without .md). Returns sanitized text, fields, line count, hash and token estimate. Read-only.",
+                "endpoint": "POST /api/vault/read",
+                "reply": "{\"status\": \"ok\", \"category\", \"name\", \"fields\", \"text\", \"lines\", \"hash\", \"tokens\"}",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "category": { "type": "string", "description": "category folder name under vault" },
+                        "name": { "type": "string", "description": "note name without .md extension" }
+                    },
+                    "required": ["category", "name"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "id": "vault_search",
+                "name": "Search Vault Notes",
+                "kind": "builtin",
+                "category": "workspace",
+                "enabled": true,
+                "description": "Search across Markdown notes under Release\\data\\vault and return matching context slices. Read-only.",
+                "endpoint": "POST /api/vault/search",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "search string across vault notes" },
+                        "context_lines": { "type": "integer", "minimum": 0, "description": "lines of context around each match" },
+                        "max_matches": { "type": "integer", "minimum": 1, "description": "maximum number of matches to return" }
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "id": "vault_write",
+                "name": "Write Vault Note",
+                "kind": "builtin",
+                "category": "workspace",
+                "enabled": true,
+                "description": "Create or update one Markdown note under Release\\data\\vault by category and name (without .md). Preserves existing frontmatter fields and writes atomically. Refused in Plan mode (read-only); body must be non-empty and headings must not contain square brackets.",
+                "endpoint": "POST /api/vault/write",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "category": { "type": "string", "description": "category folder name under vault" },
+                        "name": { "type": "string", "description": "note name without .md extension" },
+                        "body": { "type": "string", "description": "non-empty Markdown body text" },
+                        "title": { "type": "string", "description": "optional display title stored in frontmatter" }
+                    },
+                    "required": ["category", "name", "body"],
+                    "additionalProperties": false
+                }
             }
         ],
         "note": "Twenty-seven built-in tools of this release, every one served by this Rust process itself. Modular tools are folders under Release\\tools; they are appended to this list by /api/agent/tools and listed with their manifests by /api/tools/modular."
@@ -2051,7 +2145,7 @@ pub fn handle(method: &str, path: &str, body: Value, state: &AppState) -> Option
         ("POST", "/api/app/mode") => Some(ok(serde_json::json!({ "ok": true }))),
         ("POST", "/api/app/quit") => Some(ok(serde_json::json!({ "ok": true }))),
         ("POST", "/api/skills") => Some(create_skill(body, state)),
-        ("POST", "/api/skills/add") => Some(refused("Skills are folders on disk in V2; adding one here is not supported.")),
+        ("POST", "/api/skills/add") => Some(create_skill(body, state)),
         ("POST", "/api/serving/tunnel") | ("POST", "/api/serving/share") => {
             Some(refused("Sharing and tunneling are not part of V2: this engine answers on 127.0.0.1 only."))
         }
@@ -2227,6 +2321,20 @@ pub fn handle_prefixed(method: &str, path: &str, body: Value, state: &AppState) 
                 };
                 let text = body["body"].as_str().unwrap_or(current.as_str());
                 let content = format!("# {name}\nowner: user\n{}\ntriggers: {}\n\n{}\n", description.trim(), triggers.join(", "), text);
+                if content.len() as u64 > crate::api::tools::SKILL_MAX_BYTES {
+                    return Some(refused(&format!(
+                        "Skill exceeds {} bytes cap ({} bytes).",
+                        crate::api::tools::SKILL_MAX_BYTES,
+                        content.len()
+                    )));
+                }
+                let reasons = crate::desktop::guard::skill_import_guard(&content);
+                if !reasons.is_empty() {
+                    return Some(refused(&format!(
+                        "Imported skills never auto-approve tools or auto-execute scripts/: {}",
+                        reasons.join("; ")
+                    )));
+                }
                 if let Err(reason) = atomic_write_file(&user_file, &content) {
                     return Some(refused(&reason));
                 }

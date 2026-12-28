@@ -5407,34 +5407,66 @@ pub(crate) fn read_skill(state: &AppState, body: &[u8]) -> (Value, StatusCode) {
             StatusCode::BAD_REQUEST,
         );
     }
-    let dir = state.exe_dir.join(SKILL_DIR);
-    let gate = crate::path_gate::PathGate::new(&dir, crate::path_gate::Scope::Workspace).with_data_dir(&state.data_dir);
-    let canonical_dir = match gate.canonical_root() {
-        Ok(path) => path,
-        Err(_) => {
+    let mut known: Vec<String> = SKILL_NAMES.iter().map(|s| String::from(*s)).collect();
+    known.extend(crate::compat::skill_names(state));
+    known.sort();
+    known.dedup();
+
+    let canonical_path = if let Some((_, file)) = crate::compat::skill_folders(state)
+        .into_iter()
+        .find(|(held, _)| held == name)
+    {
+        let Some(root) = file.parent().and_then(Path::parent) else {
             return (
-                serde_json::json!({
-                    "status": "error",
-                    "skill": name,
-                    "reason": format!("no skills folder at {}", dir.display())
-                }),
+                serde_json::json!({ "status": "error", "skill": name, "reason": "invalid skill directory layout" }),
+                StatusCode::BAD_REQUEST,
+            );
+        };
+        let (Ok(root_canon), Ok(file_canon)) = (std::fs::canonicalize(root), std::fs::canonicalize(&file)) else {
+            return (
+                serde_json::json!({ "status": "error", "skill": name, "reason": "cannot resolve skill path" }),
                 StatusCode::NOT_FOUND,
+            );
+        };
+        if !file_canon.starts_with(&root_canon) || !file_canon.is_file() {
+            return (
+                serde_json::json!({ "status": "error", "skill": name, "reason": "skill path escapes its root folder" }),
+                StatusCode::FORBIDDEN,
             );
         }
-    };
-    let path = dir.join(format!("{name}.md"));
-    let canonical_path = match gate.resolve(&path.to_string_lossy(), crate::path_gate::AccessMode::Read) {
-        Ok(path) => path,
-        Err(_) => {
-            return (
-                serde_json::json!({
-                    "status": "error",
-                    "skill": name,
-                    "reason": format!("no skill named {name} in {}", display_path(&canonical_dir)),
-                    "known": SKILL_NAMES
-                }),
-                StatusCode::NOT_FOUND,
-            );
+        file_canon
+    } else {
+        let dir = state.exe_dir.join(SKILL_DIR);
+        let gate = crate::path_gate::PathGate::new(&dir, crate::path_gate::Scope::Workspace)
+            .with_data_dir(&state.data_dir);
+        let canonical_dir = match gate.canonical_root() {
+            Ok(path) => path,
+            Err(_) => {
+                return (
+                    serde_json::json!({
+                        "status": "error",
+                        "skill": name,
+                        "reason": format!("no skills folder at {}", dir.display()),
+                        "known": known
+                    }),
+                    StatusCode::NOT_FOUND,
+                );
+            }
+        };
+        let path = dir.join(format!("{name}.md"));
+        match gate.resolve(&path.to_string_lossy(), crate::path_gate::AccessMode::Read) {
+            Ok(path) => path,
+            Err(_) => {
+                return (
+                    serde_json::json!({
+                        "status": "error",
+                        "skill": name,
+                        "reason": format!("no skill named {name} in {}", display_path(&canonical_dir)),
+                        "known": known
+                    }),
+                    StatusCode::NOT_FOUND,
+                );
+            }
         }
     };
     let size = std::fs::metadata(&canonical_path).map(|m| m.len()).unwrap_or(0);
@@ -5920,6 +5952,9 @@ pub(crate) const PLAN_ALLOWED_TOOLS: &[&str] = &[
     "sys_probe",
     "ui_map",
     "ui_zoom",
+    "vault_manifest",
+    "vault_read",
+    "vault_search",
     "visual_inspect",
     "web_crawl_docs",
     "web_read_page",
@@ -5998,6 +6033,9 @@ pub(crate) fn plan_mode_request_tool(method: &str, path: &str, body: &[u8]) -> O
         "/api/vision/inspect" => "visual_inspect",
         "/api/vision/ui-map" => "ui_map",
         "/api/vision/ui-zoom" => "ui_zoom",
+        "/api/vault/manifest" if ai_tool_context(&parsed) => "vault_manifest",
+        "/api/vault/read" if ai_tool_context(&parsed) => "vault_read",
+        "/api/vault/search" if ai_tool_context(&parsed) => "vault_search",
         "/api/vault/write" if ai_tool_context(&parsed) => "vault_write",
         "/api/vault/rename" if ai_tool_context(&parsed) => "vault_rename",
         "/api/vault/delete" if ai_tool_context(&parsed) => "vault_delete",

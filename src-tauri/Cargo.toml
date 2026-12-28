@@ -1,4 +1,5 @@
 [package]
+default-run = "unstrata_v2"
 name = "unstrata_v2"
 version = "2.1.0"
 description = "UnStrata_V2: a light WebView2 window that never loads weights on its own. Opens as a notepad (0 ms, no VRAM), listens on 127.0.0.1:47931, raises the engine only when the user presses Start Engine."

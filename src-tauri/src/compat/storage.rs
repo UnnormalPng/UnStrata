@@ -156,6 +156,83 @@ pub(super) fn create_skill(body: Value, state: &AppState) -> Reply {
     ok(skills(state))
 }
 
+/// Shared parser for description and triggers in SKILL.md (matches `skills()`).
+pub fn skill_meta_from_body(body: &str) -> (String, Vec<String>) {
+    let description = body
+        .lines()
+        .find(|line| {
+            let t = line.trim();
+            !t.is_empty()
+                && !t.starts_with('#')
+                && !t.starts_with("triggers:")
+                && !t.starts_with("owner:")
+        })
+        .map(|line| line.trim().to_string())
+        .unwrap_or_default();
+    let triggers = body
+        .lines()
+        .find(|line| line.trim().starts_with("triggers:"))
+        .map(|line| {
+            line.split(':')
+                .nth(1)
+                .unwrap_or("")
+                .split(',')
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<String>>()
+        })
+        .unwrap_or_default();
+    (description, triggers)
+}
+
+/// Strict skill installation for `skill_creator` and CLI.
+/// Refused in Plan mode, capped at SKILL_MAX_BYTES (32 KiB), and never accepts a guard-bypass flag.
+pub fn install_skill_checked(
+    state: &AppState,
+    name: &str,
+    description: &str,
+    triggers: &[String],
+    body: &str,
+) -> Result<PathBuf, String> {
+    if crate::api::tools::plan_mode_active(state) {
+        return Err(String::from("plan mode is read-only: skill installation refused"));
+    }
+    let name = name.trim();
+    if !super::skill_stem_ok(name) || !crate::api::tools::skill_name_is_safe(name) {
+        return Err(String::from("invalid skill name: use ASCII [a-zA-Z0-9_-], max 64 chars"));
+    }
+    let desc = description.replace(['\r', '\n'], " ");
+    let clean_triggers: Vec<String> = triggers
+        .iter()
+        .map(|t| t.replace([':', ',', '\r', '\n'], " ").trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let content = format!(
+        "# {name}\nowner: user\n{}\ntriggers: {}\n\n{}\n",
+        desc.trim(),
+        clean_triggers.join(", "),
+        body.trim()
+    );
+    if content.len() as u64 > crate::api::tools::SKILL_MAX_BYTES {
+        return Err(format!(
+            "skill exceeds {} bytes cap ({} bytes)",
+            crate::api::tools::SKILL_MAX_BYTES,
+            content.len()
+        ));
+    }
+    let reasons = crate::desktop::guard::skill_import_guard(&content);
+    if !reasons.is_empty() {
+        return Err(format!("skill_import_guard rejected skill: {}", reasons.join("; ")));
+    }
+    let dir = state.data_dir.join("skills").join(name);
+    std::fs::create_dir_all(&dir)
+        .map_err(|err| format!("skill folder could not be created: {err}"))?;
+    let file = dir.join("SKILL.md");
+    atomic_write_file(&file, &content)?;
+    crate::api::tools::note_write(state, &file);
+    Ok(file)
+}
+
 /// `DELETE /api/skills/{name}` removes one folder the person wrote (UI Overhaul 2). A folder carrying
 /// this layer's `owner: user` marker is the person's own and is removed whole; a folder the release
 /// shipped is protected and answers the refusal instead, because a door that takes away a shipped

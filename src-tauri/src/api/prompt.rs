@@ -2946,16 +2946,58 @@ pub(crate) fn skill_entries(state: &AppState) -> Vec<crate::router::smart_route:
     let mut entries: Vec<crate::router::smart_route::SkillEntry> = Vec::new();
     for (name, blurb) in SKILL_BLURBS {
         let enabled = stored.get(name).and_then(|v| v.as_bool()).unwrap_or(true);
-        entries.push(crate::router::smart_route::SkillEntry { name: String::from(name), enabled, description: String::from(blurb) });
+        entries.push(crate::router::smart_route::SkillEntry {
+            name: String::from(name),
+            enabled,
+            description: String::from(blurb),
+        });
     }
-    for name in crate::compat::skill_names(state) {
+    // `skill_folders` is sorted by name, keeping the Frame 0 index byte-stable.
+    for (name, file) in crate::compat::skill_folders(state) {
         if SKILL_BLURBS.iter().any(|pair| pair.0 == name) {
             continue;
         }
         let enabled = stored.get(name.as_str()).and_then(|v| v.as_bool()).unwrap_or(true);
-        entries.push(crate::router::smart_route::SkillEntry { name, enabled, description: String::new() });
+        let body = std::fs::read_to_string(&file).unwrap_or_default();
+        let (desc, triggers) = crate::compat::skill_meta_from_body(&body);
+        let combined = if triggers.is_empty() {
+            desc
+        } else {
+            format!("{desc} ({})", triggers.join(", "))
+        };
+        let description: String = combined.trim().chars().take(200).collect();
+        entries.push(crate::router::smart_route::SkillEntry { name, enabled, description });
     }
     entries
+}
+
+pub(crate) fn read_skill_text_for_state(state: &AppState, name: &str) -> String {
+    const SKILL_CAP: usize = 32 * 1024;
+    if !crate::api::tools::skill_name_is_safe(name) {
+        return String::new();
+    }
+    if let Some((_, file)) = crate::compat::skill_folders(state)
+        .into_iter()
+        .find(|(held, _)| held == name)
+    {
+        if let (Some(root), Ok(file_canon)) = (
+            file.parent().and_then(Path::parent),
+            std::fs::canonicalize(&file),
+        ) {
+            if let Ok(root_canon) = std::fs::canonicalize(root) {
+                if file_canon.starts_with(&root_canon) && file_canon.is_file() {
+                    if let Ok(bytes) = std::fs::read(&file_canon) {
+                        if bytes.len() <= SKILL_CAP {
+                            if let Ok(text) = String::from_utf8(bytes) {
+                                return text;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    read_skill_text(&state.exe_dir, name)
 }
 
 /// The tool list the engine is handed, with the delegation tools taken out when the switch is off. A
@@ -3033,7 +3075,7 @@ pub(crate) fn skill_instructions(state: &AppState, wire: &[Value]) -> String {
         if !crate::api::tools::skill_name_is_safe(name.as_str()) {
             continue;
         }
-        let text = read_skill_text(&state.exe_dir, name.as_str());
+        let text = read_skill_text_for_state(state, name.as_str());
         if text.is_empty() {
             continue;
         }
