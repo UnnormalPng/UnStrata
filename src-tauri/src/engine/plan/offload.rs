@@ -263,15 +263,19 @@ fn load_mode_block(
         }
     }
     let expert_offload_active = scan.is_some_and(|s| s.has_experts && over_vram);
-    let fits_free_ram_headroom = scan.is_some_and(|s| {
-        s.total_bytes.saturating_add(4u64 << 30) <= free_ram_bytes
-    });
-    // 2. The offloaded / PLE pairing. When CPU-offloaded MoE weights fit free RAM with headroom,
-    // --load-mode none avoids mmap faults on expert reads (measured 49.7 vs 43.4 t/s at ub=2048 and
-    // 53.3 t/s / 790.2 t/s at ub=4096 on build 13727). Tight RAM and PLE-only paths keep mmap.
+    // Only the CPU-resident expert tensors need host RAM (non-expert weights live in VRAM).
+    // Fall back to total_bytes when expert_bytes was not reported by the scan.
+    let expert_ram_bytes = scan
+        .map(|s| if s.expert_bytes > 0 { s.expert_bytes } else { s.total_bytes })
+        .unwrap_or(0);
+    let fits_free_ram_headroom = scan.is_some()
+        && expert_ram_bytes.saturating_add(4u64 << 30) <= free_ram_bytes;
+    // 2. The offloaded / PLE pairing. When CPU-offloaded MoE expert weights fit free RAM with
+    // 4 GiB headroom, --load-mode none avoids mmap faults on expert reads (measured 53.3 t/s /
+    // 790.2 t/s on build 13727). Tight RAM (e.g. 150+ GiB MoE > host RAM) and PLE-only paths keep mmap.
     if mode.is_none() && (fit_off || ple_active) && page_names_load_mode {
         if expert_offload_active && fits_free_ram_headroom {
-            notes.push(String::from("--load-mode none rides: CPU-offloaded MoE weights fit free RAM with 4 GiB headroom, avoiding mmap faults on expert reads"));
+            notes.push(String::from("--load-mode none rides: CPU-offloaded MoE expert weights fit free RAM with 4 GiB headroom, avoiding mmap faults on expert reads"));
             mode = Some(String::from("none"));
         } else {
             notes.push(String::from("--load-mode mmap rides: an offloaded load reads through the map"));

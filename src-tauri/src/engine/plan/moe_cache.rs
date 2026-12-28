@@ -18,6 +18,10 @@ use crate::engine::ModelScan;
 /// --moe-cache-mib 0).
 pub const MOE_CACHE_MIN_HEADROOM_MIB: u64 = 3072;
 
+/// Splits GPU expert coverage: <30% -> 0.85, >=30% -> 0.70, unknown -> 0.0 (b13727 Step 26/27).
+pub const MOE_CACHE_LOW_COVERAGE_RATIO: f64 = 0.30;
+pub fn auto_moe_cache_cpu_share(_mtp_active: bool, expert_vram_coverage: Option<f64>) -> &'static str { match expert_vram_coverage { Some(cov) if cov < MOE_CACHE_LOW_COVERAGE_RATIO => "0.85", Some(_) => "0.70", None => "0.0" } }
+
 pub fn expert_cache_flags(
     args: &mut Vec<String>,
     notes: &mut Vec<String>,
@@ -25,6 +29,8 @@ pub fn expert_cache_flags(
     scan: Option<&ModelScan>,
     over_vram: bool,
     vram_room_mib: u64,
+    mtp_active: bool,
+    expert_vram_coverage: Option<f64>,
     overrides: &LaunchOverrides,
 ) {
     let auto = scan.is_some_and(|s| s.has_experts && over_vram);
@@ -54,13 +60,26 @@ pub fn expert_cache_flags(
     match overrides.moe_cache_cpu_share {
         Some(v) => push_gated(args, notes, help, "--moe-cache-cpu-share", Some(v.to_string())),
         None => {
-            /* The shipped page declares this switch `F, from 0 to 1` - a fraction, never a percentage.
-               The worker-era spelling handed the parser "50" and the real llama-server answered
-               "error while handling argument --moe-cache-cpu-share: invalid value" and died before a
-               single weight was read. The fraction form is the one the binary's own page names, so the
-               auto value rides as 0.0 (GPU-only expert cache; commit c518f56). */
+            /* The shipped page declares this switch `F, from 0 to 1` - a fraction, never a percentage. */
             if auto {
-                push_gated(args, notes, help, "--moe-cache-cpu-share", Some(String::from("0.0")));
+                let cache_enabled = overrides
+                    .moe_cache_mib
+                    .map_or(vram_room_mib >= MOE_CACHE_MIN_HEADROOM_MIB, |v| v > 0);
+                let share = if cache_enabled {
+                    auto_moe_cache_cpu_share(mtp_active, expert_vram_coverage)
+                } else {
+                    "0.0"
+                };
+                push_gated(args, notes, help, "--moe-cache-cpu-share", Some(String::from(share)));
+                if share != "0.0" {
+                    if let Some(cov) = expert_vram_coverage {
+                        notes.push(format!(
+                            "auto --moe-cache-cpu-share {share}: GPU expert cache covers ~{:.0}% of expert weights ({} {:.0}% threshold) {}, tuned from b13727 CPU-offload MoE sweeps",
+                            cov * 100.0,
+                            if cov < MOE_CACHE_LOW_COVERAGE_RATIO { "below" } else { "at or above" }, MOE_CACHE_LOW_COVERAGE_RATIO * 100.0, if mtp_active { "with draft-mtp" } else { "without draft-mtp" },
+                        ));
+                    }
+                }
             }
         }
     }

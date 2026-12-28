@@ -458,9 +458,18 @@ pub fn llama_server_argv_with_overrides(
     // the VRAM compute buffers. The short spelling rides when the page carries it.
     // Pass 8C: compute speculative flags early so auto ubatch stays at 2048 when draft-mtp is
     // armed and so draft-mtp keeps its VRAM headroom reservation below.
+    let (auto_spec, auto_spec_note) = if overrides.spec_mode.is_none() {
+        spec::auto_spec_mode(help, scan, overrides.build_number, &args)
+    } else {
+        (None, None)
+    };
+    let effective_spec_mode = overrides.spec_mode.as_deref().or(auto_spec);
+    if let Some(note) = auto_spec_note {
+        notes.push(note);
+    }
     let (spec_args, spec_notes) = spec::spec_flags(
         help,
-        overrides.spec_mode.as_deref(),
+        effective_spec_mode,
         overrides.spec_draft_n_max,
         overrides.spec_draft_p_min,
         scan,
@@ -608,8 +617,30 @@ pub fn llama_server_argv_with_overrides(
         v_kind,
         spec_arms_mtp,
     );
-    moe_cache::expert_cache_flags(&mut args, &mut notes, help, scan, over_vram, moe_cache_room_mib, overrides);
+    let expert_vram_coverage = scan
+        .filter(|s| s.has_experts && s.expert_bytes > 0)
+        .map(|s| {
+            let expert_mib = s.expert_bytes.div_ceil(1024 * 1024).max(1);
+            (moe_cache_room_mib as f64 / expert_mib as f64).clamp(0.0, 1.0)
+        });
+    moe_cache::expert_cache_flags(
+        &mut args,
+        &mut notes,
+        help,
+        scan,
+        over_vram,
+        moe_cache_room_mib,
+        spec_arms_mtp,
+        expert_vram_coverage,
+        overrides,
+    );
     offload::offload_block(&mut args, &mut notes, help, scan, over_vram, effective_vram_room_mib, footprint_bytes, free_ram_bytes, overrides);
+    // CPU-offloaded MoE decode is sensitive to OS thread scheduling latency on Windows; raise
+    // worker priority (--prio 2) and spin-poll (--poll 0) when the binary exposes them.
+    if scan.is_some_and(|s| s.has_experts && over_vram) {
+        push_gated(&mut args, &mut notes, help, "--prio", Some(String::from("2")));
+        push_gated(&mut args, &mut notes, help, "--poll", Some(String::from("0")));
+    }
     args.extend(spec_args);
     notes.extend(spec_notes);
     if let Some(scan) = scan {
@@ -1616,6 +1647,93 @@ mod fixture_tests {
             Some(&hybrid), false, 0, hybrid.total_bytes, 16u64 << 30, &LaunchOverrides::default(),
         );
         assert!(hybrid_args.windows(2).any(|pair| pair[0] == "--checkpoint-every-n-tokens" && pair[1] == "768"));
+    }
+
+    #[test]
+    fn step28_auto_mtp_arms_on_b13727_and_respects_explicit_off() {
+        const PAGE: &str = "-m PATH\n--host HOST\n--port N\n-np N\n-t N\n-c N\n-b N\n-ub N\n--jinja\n--cache-ram N\n--moe-cache-fit\n--moe-cache-mib N\n--moe-cache-cpu-share F\n  from 0 to 1\n-ot REGEX\n-ngl N\n--fit [on|off]\n--load-mode MODE\n--spec-type TYPE\n--spec-draft-n-max N\n--prio N\n--poll N\n";
+        let scan = crate::engine::ModelScan {
+            arch: String::from("qwen4exp"),
+            has_experts: true,
+            has_mtp: true,
+            nextn_predict_layers: 1,
+            total_bytes: 22u64 << 30,
+            expert_bytes: 17u64 << 30,
+            ..Default::default()
+        };
+        let b13727 = llama_server_argv_with_overrides(
+            &LaunchOverrides { build_number: Some(13727), ..LaunchOverrides::default() },
+            Path::new("C:/models/qwen.gguf"), 8080, PAGE, Some(&scan), 12000, 8192,
+            8, None, None, 0, 32u64 << 30, 64.0, 40.0, 0,
+        );
+        let j1 = b13727.args.join(" ");
+        assert!(j1.contains("--spec-type draft-mtp"), "b13727+ auto-arms MTP: {j1}");
+        assert!(j1.contains("-ub 2048"), "auto MTP keeps -ub 2048: {j1}");
+        assert!(j1.contains("--moe-cache-cpu-share 0.70"), "auto MTP uses cpu-share 0.70: {j1}");
+        assert!(j1.contains("--prio 2") && j1.contains("--poll 0"), "CPU-offloaded MoE arms prio/poll: {j1}");
+
+        let explicit_off = llama_server_argv_with_overrides(
+            &LaunchOverrides {
+                build_number: Some(13727),
+                spec_mode: Some(String::from("off")),
+                ..LaunchOverrides::default()
+            },
+            Path::new("C:/models/qwen.gguf"), 8080, PAGE, Some(&scan), 12000, 8192,
+            8, None, None, 0, 32u64 << 30, 64.0, 40.0, 0,
+        );
+        assert!(!explicit_off.args.join(" ").contains("--spec-type"), "explicit off suppresses auto MTP");
+
+        let old_build = llama_server_argv_with_overrides(
+            &LaunchOverrides { build_number: Some(13024), ..LaunchOverrides::default() },
+            Path::new("C:/models/qwen.gguf"), 8080, PAGE, Some(&scan), 12000, 8192,
+            8, None, None, 0, 32u64 << 30, 64.0, 40.0, 0,
+        );
+        assert!(!old_build.args.join(" ").contains("--spec-type"), "pre-b13727 qwen4exp stays safe");
+    }
+
+    #[test]
+    fn step28_low_coverage_cpu_share_and_expert_ram_headroom() {
+        const PAGE: &str = "-m PATH\n--host HOST\n--port N\n-np N\n-t N\n-c N\n-b N\n-ub N\n--jinja\n--cache-ram N\n--moe-cache-fit\n--moe-cache-mib N\n--moe-cache-cpu-share F\n  from 0 to 1\n-ot REGEX\n-ngl N\n--fit [on|off]\n--load-mode MODE\n--spec-type TYPE\n--spec-draft-n-max N\n";
+        let big_moe = crate::engine::ModelScan {
+            arch: String::from("qwen4exp"),
+            has_experts: true,
+            has_mtp: true,
+            nextn_predict_layers: 1,
+            total_bytes: 152u64 << 30,
+            expert_bytes: 148u64 << 30,
+            ..Default::default()
+        };
+        let no_mtp = llama_server_argv_with_overrides(
+            &LaunchOverrides { spec_mode: Some(String::from("off")), ..LaunchOverrides::default() },
+            Path::new("C:/models/big.gguf"), 8080, PAGE, Some(&big_moe), 12000, 8192,
+            8, None, None, 0, 64u64 << 30, 128.0, 64.0, 0,
+        );
+        let j_no = no_mtp.args.join(" ");
+        assert!(j_no.contains("--moe-cache-cpu-share 0.85"), "low expert coverage without MTP uses 0.85: {j_no}");
+        assert!(j_no.contains("--load-mode mmap"), "148 GiB experts on 64 GiB free RAM stays mmap: {j_no}");
+
+        let with_mtp = llama_server_argv_with_overrides(
+            &LaunchOverrides { build_number: Some(13727), ..LaunchOverrides::default() },
+            Path::new("C:/models/big.gguf"), 8080, PAGE, Some(&big_moe), 12000, 8192,
+            8, None, None, 0, 64u64 << 30, 128.0, 64.0, 0,
+        );
+        assert!(with_mtp.args.join(" ").contains("--moe-cache-cpu-share 0.85"), "low coverage with MTP uses 0.85");
+        assert_eq!(super::moe_cache::auto_moe_cache_cpu_share(true, Some(0.24)), "0.85");
+        assert_eq!(super::moe_cache::auto_moe_cache_cpu_share(true, Some(0.49)), "0.70");
+        assert_eq!(super::moe_cache::auto_moe_cache_cpu_share(false, None), "0.0");
+
+        let mid_moe = crate::engine::ModelScan {
+            arch: String::from("qwen4exp"),
+            has_experts: true,
+            total_bytes: 22u64 << 30,
+            expert_bytes: 18u64 << 30,
+            ..Default::default()
+        };
+        let fits_experts = llama_server_argv(
+            Path::new("C:/models/mid.gguf"), 8080, PAGE, Some(&mid_moe), 12000, 8192,
+            8, None, None, 0, 23u64 << 30, 32.0, 23.0, 0,
+        );
+        assert!(fits_experts.args.join(" ").contains("--load-mode none"), "18+4 <= 23 GiB free RAM uses none");
     }
 
     #[test]

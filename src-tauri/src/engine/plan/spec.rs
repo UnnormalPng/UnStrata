@@ -17,11 +17,47 @@ pub const SPEC_DRAFT_N_MAX_MIN: u64 = 1;
 pub const SPEC_DRAFT_N_MAX_DEFAULT: u64 = 2;
 pub const SPEC_DRAFT_N_MAX_CEILING: u64 = 6;
 
+/// Minimum verified engine build where `qwen4exp` + `--spec-type draft-mtp` clears upstream #30860.
+pub const QWEN4EXP_MTP_MIN_BUILD: u64 = 13727;
+
 /// Whether one scan carries the MTP (next-token prediction) heads `draft-mtp` needs. The metadata
 /// key is the authoritative declaration; tensor names carrying `mtp`/`draft` are the fallback for
 /// packs that name no key.
 pub fn has_mtp_heads(scan: Option<&ModelScan>) -> bool {
     scan.is_some_and(|s| s.has_mtp || s.nextn_predict_layers > 0)
+}
+
+/// Auto-selects `"mtp"` when the user left `spec_mode` unset, the weights carry MTP heads, no
+/// external draft model is already present, the binary advertises `--spec-type`, and (for
+/// `qwen4exp`) the engine build clears the verified #30860 baseline (`b13727+`).
+pub fn auto_spec_mode(
+    help: &str,
+    scan: Option<&ModelScan>,
+    build_number: Option<u64>,
+    existing: &[String],
+) -> (Option<&'static str>, Option<String>) {
+    let Some(s) = scan else {
+        return (None, None);
+    };
+    if !has_mtp_heads(Some(s)) || names_external_draft(existing) {
+        return (None, None);
+    }
+    if !super::moe_plan::help_supports(help.to_string(), "--spec-type".to_string()) {
+        return (None, None);
+    }
+    let arch_is_qwen4exp = s.arch.to_ascii_lowercase().contains("qwen4exp");
+    if arch_is_qwen4exp && !build_number.is_some_and(|b| b >= QWEN4EXP_MTP_MIN_BUILD) {
+        return (None, None);
+    }
+    let build_label = build_number
+        .map(|b| format!("build {b}"))
+        .unwrap_or_else(|| String::from("verified arch"));
+    (
+        Some("mtp"),
+        Some(format!(
+            "auto spec_mode=mtp armed ({build_label}): weights carry MTP heads and no external draft is set"
+        )),
+    )
 }
 
 /// Whether one argv already names an external draft model. Upstream issues #27839 / #27850: an

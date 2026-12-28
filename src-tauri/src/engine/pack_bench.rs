@@ -696,24 +696,38 @@ fn u64_field(value: &Value, key: &str) -> Option<u64> {
 
 pub fn parse_bench_telemetry(body: &Value) -> BenchTelemetry {
     if let Some(timings) = body.get("timings").and_then(Value::as_object) {
-        let cache_n = u32_field(&Value::Object(timings.clone()), "cache_n");
-        let prompt_tokens = u32_field(&Value::Object(timings.clone()), "prompt_n");
-        let predicted_tokens = u32_field(&Value::Object(timings.clone()), "predicted_n");
-        let uncached = match (prompt_tokens, cache_n) {
-            (Some(prompt), Some(cached)) => prompt.checked_sub(cached),
+        let timings_val = Value::Object(timings.clone());
+        let cache_n = u32_field(&timings_val, "cache_n");
+        let prompt_n = u32_field(&timings_val, "prompt_n");
+        let predicted_tokens = u32_field(&timings_val, "predicted_n");
+        let usage_prompt_tokens = body
+            .get("usage")
+            .and_then(|u| u32_field(u, "prompt_tokens"));
+        // llama-server reports timings.prompt_n as newly evaluated (uncached) prompt tokens and
+        // timings.cache_n as tokens reused from KV cache; usage.prompt_tokens (when present) is
+        // their sum. Fall back to cache_n + prompt_n when usage is absent.
+        let total_input_tokens = usage_prompt_tokens.or_else(|| match (prompt_n, cache_n) {
+            (Some(p), Some(c)) => Some(p.saturating_add(c)),
+            (Some(p), None) => Some(p),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        });
+        let uncached = match (prompt_n, total_input_tokens, cache_n) {
+            (Some(p), _, _) => Some(p),
+            (None, Some(total), Some(cached)) => total.checked_sub(cached),
             _ => None,
         };
         return BenchTelemetry {
             format: BenchTelemetryFormat::LlamaTimings,
             cache_n,
-            prompt_tokens,
-            total_input_tokens: prompt_tokens,
+            prompt_tokens: total_input_tokens.or(prompt_n),
+            total_input_tokens,
             uncached_input_tokens: uncached,
-            prompt_per_second: f64_field(&Value::Object(timings.clone()), "prompt_per_second"),
-            prompt_ms: u64_field(&Value::Object(timings.clone()), "prompt_ms"),
+            prompt_per_second: f64_field(&timings_val, "prompt_per_second"),
+            prompt_ms: u64_field(&timings_val, "prompt_ms"),
             predicted_tokens,
-            predicted_per_second: f64_field(&Value::Object(timings.clone()), "predicted_per_second"),
-            predicted_ms: u64_field(&Value::Object(timings.clone()), "predicted_ms"),
+            predicted_per_second: f64_field(&timings_val, "predicted_per_second"),
+            predicted_ms: u64_field(&timings_val, "predicted_ms"),
         };
     }
     let Some(usage) = body.get("usage").and_then(Value::as_object) else {
@@ -1195,10 +1209,16 @@ fn allocate_bench_port() -> Result<u16, String> {
     }
     #[cfg(not(test))]
     {
-        for offset in 0.._band {
-            let Some(port) = base.checked_add(offset) else { break; };
+        use std::sync::atomic::{AtomicU16, Ordering};
+        static NEXT_OFFSET: AtomicU16 = AtomicU16::new(0);
+        let band = _band.max(1);
+        let start = NEXT_OFFSET.fetch_add(1, Ordering::Relaxed) % band;
+        for step in 0..band {
+            let offset = (start + step) % band;
+            let Some(port) = base.checked_add(offset) else { continue; };
             if port == crate::api_port() { continue; }
             if std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
+                NEXT_OFFSET.store((offset + 1) % band, Ordering::Relaxed);
                 return Ok(port);
             }
         }
@@ -1930,11 +1950,16 @@ mod tests {
 
     #[test]
     fn telemetry_parsers_keep_each_usage_format_separate() {
-        let llama = parse_bench_telemetry(&timings(128, 1024));
+        let llama = parse_bench_telemetry(&timings(128, 896));
         assert_eq!(llama.format, BenchTelemetryFormat::LlamaTimings);
         assert_eq!(llama.cache_n, Some(128));
         assert_eq!(llama.total_input_tokens, Some(1024));
         assert_eq!(llama.uncached_input_tokens, Some(896));
+
+        let llama_restore = parse_bench_telemetry(&timings(1007, 19));
+        assert_eq!(llama_restore.cache_n, Some(1007));
+        assert_eq!(llama_restore.total_input_tokens, Some(1026));
+        assert_eq!(llama_restore.uncached_input_tokens, Some(19));
 
         let openai = parse_bench_telemetry(&json!({
             "usage": {
@@ -1976,7 +2001,7 @@ mod tests {
             Ok(response(timings(0, 1024))),
             Ok(response(timings(0, 1024))),
             Ok(response(timings(0, 1024))),
-            Ok(response(timings(1024, 1024))),
+            Ok(response(timings(1024, 0))),
         ];
         let samples = vec![
             sample(100, 1000, 500, None),
@@ -2012,7 +2037,7 @@ mod tests {
             Ok(response(timings(0, 1024))),
             Ok(response(timings(0, 1024))),
             Ok(response(timings(0, 1024))),
-            Ok(response(timings(1024, 1024))),
+            Ok(response(timings(1024, 0))),
         ];
         let (record, process, _, _) = run_mock(spec, responses, vec![sample(1, 1, 1, None); 4]);
         assert_eq!(process.starts, 3, "economics must not suppress save/restart/restore");
