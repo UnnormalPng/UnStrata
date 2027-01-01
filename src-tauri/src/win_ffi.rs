@@ -101,6 +101,7 @@ extern "system" {
     pub fn CloseHandle(handle: *mut c_void) -> i32;
     pub fn GetExitCodeProcess(process: *mut c_void, code: *mut u32) -> i32;
     pub fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
+    pub fn ReleaseMutex(handle: *mut c_void) -> i32;
     pub fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
     pub fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
     pub fn GetDiskFreeSpaceExW(directory: *const u16, free: *mut u64, total: *mut u64, avail: *mut u64) -> i32;

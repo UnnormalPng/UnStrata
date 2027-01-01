@@ -14,7 +14,74 @@ pub(crate) const RUNTIMES_FOLDER: &str = "runtimes";
 pub(crate) const MAX_RUNTIME_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const MAX_RUNTIME_ENTRIES: usize = crate::engine::updater::UPDATER_MAX_ENTRIES;
 static STAGING_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(not(target_os = "windows"))]
 static RUNTIME_LIFECYCLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_os = "windows")]
+struct RuntimeLock {
+    handle: *mut std::ffi::c_void,
+}
+
+#[cfg(not(target_os = "windows"))]
+struct RuntimeLock {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for RuntimeLock {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            if !self.handle.is_null() {
+                unsafe {
+                    crate::win_ffi::ReleaseMutex(self.handle);
+                    crate::win_ffi::CloseHandle(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn runtime_lock_name(data_dir: &Path, id: &str, version: &str) -> String {
+    let root = data_dir.canonicalize().unwrap_or_else(|_| data_dir.to_path_buf());
+    let root_text = root.to_string_lossy().to_ascii_lowercase();
+    let mut stream = crate::engine::moe_plan::Sha256Stream::new();
+    stream.update(root_text.as_bytes());
+    stream.update(b"\0");
+    stream.update(id.as_bytes());
+    stream.update(b"\0");
+    stream.update(version.as_bytes());
+    format!("Local\\UnstrataRuntime-{}", stream.finish_hex())
+}
+
+fn acquire_runtime_lock(data_dir: &Path, id: &str, version: &str) -> Result<RuntimeLock, String> {
+    #[cfg(target_os = "windows")]
+    {
+        const WAIT_OBJECT_0: u32 = 0;
+        const WAIT_ABANDONED: u32 = 0x80;
+        let name = runtime_lock_name(data_dir, id, version);
+        let wide = crate::win_ffi::wide(&name);
+        let handle = unsafe { crate::win_ffi::CreateMutexW(std::ptr::null(), 1, wide.as_ptr()) };
+        if handle.is_null() {
+            return Err(format!("the runtime lock could not be created: error {}", unsafe { crate::win_ffi::GetLastError() }));
+        }
+        let waited = unsafe { crate::win_ffi::WaitForSingleObject(handle, 5000) };
+        if waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED {
+            unsafe { crate::win_ffi::CloseHandle(handle) };
+            return Err(format!("the runtime is busy in another process (wait result {waited})"));
+        }
+        Ok(RuntimeLock { handle })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (data_dir, id, version);
+        Ok(RuntimeLock {
+            _guard: RUNTIME_LIFECYCLE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct InstallRequest {
@@ -379,7 +446,6 @@ pub(crate) fn install_runtime_bytes(data_dir: &Path, request: &InstallRequest, b
 
 fn install_runtime_file(data_dir: &Path, request: &InstallRequest, stage: &Path) -> Result<Value, String> {
     validate_request(request)?;
-    let _lifecycle = RUNTIME_LIFECYCLE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     crate::engine::updater::validate_download_file(stage, request.size, &request.sha256)
         .map_err(|err| format!("runtime verification failed: {err}"))?;
     let final_dir = version_dir(data_dir, &request.id, &request.version);
@@ -421,6 +487,10 @@ fn install_runtime_file(data_dir: &Path, request: &InstallRequest, stage: &Path)
         let provenance_bytes = serde_json::to_vec_pretty(&provenance_value).map_err(|err| err.to_string())?;
         crate::compat::atomic_write_bytes(&staging.join("runtime.json"), &provenance_bytes)
             .map_err(|err| format!("the runtime provenance could not be written: {err}"))?;
+        let _lifecycle = acquire_runtime_lock(data_dir, &request.id, &request.version)?;
+        if std::fs::symlink_metadata(&final_dir).is_ok() {
+            return Err(String::from("that runtime version is already installed; choose a new version"));
+        }
         let final_parent = final_dir.parent().ok_or_else(|| String::from("the runtime version has no parent folder"))?;
         std::fs::create_dir_all(final_parent).map_err(|err| format!("the runtime parent could not be created: {err}"))?;
         crate::download::reject_download_reparse_components(final_parent)?;
@@ -530,7 +600,7 @@ pub(crate) async fn verify_route(data_dir: &Path, body: &[u8]) -> (Value, Status
     };
     let owned = data_dir.to_path_buf();
     match tokio::task::spawn_blocking(move || {
-        let _lifecycle = RUNTIME_LIFECYCLE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lifecycle = acquire_runtime_lock(&owned, &id, &version)?;
         let (path, digest) = inspect_runtime(&owned, &id, &version)?;
         let mut record = super::modules_registry::record(&owned, &id)?
             .ok_or_else(|| String::from("the runtime is not registered"))?;
@@ -580,7 +650,7 @@ pub(crate) async fn remove_route(data_dir: &Path, body: &[u8]) -> (Value, Status
     };
     let owned = data_dir.to_path_buf();
     match tokio::task::spawn_blocking(move || {
-        let _lifecycle = RUNTIME_LIFECYCLE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lifecycle = acquire_runtime_lock(&owned, &id, &version)?;
         let raw_target = version_dir(&owned, &id, &version);
         let mut record = super::modules_registry::record(&owned, &id)?
             .ok_or_else(|| String::from("the runtime is not registered"))?;
@@ -719,6 +789,18 @@ mod tests {
             size: bytes.len() as u64,
             format: format.to_string(),
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn runtime_lock_name_uses_one_canonical_root_identity() {
+        let root = scratch("lock-name");
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("data root");
+        let first = runtime_lock_name(&data, "optional.ffmpeg", "1.0.0");
+        let second = runtime_lock_name(&data.join("."), "optional.ffmpeg", "1.0.0");
+        assert_eq!(first, second, "path spelling cannot bypass a cross-process lock");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
