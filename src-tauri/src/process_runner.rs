@@ -790,6 +790,20 @@ fn join_capture(handle: std::thread::JoinHandle<Result<Capture, String>>) -> Res
     }
 }
 
+/// Join a worker only for a short grace period. Dropping an unfinished JoinHandle detaches it;
+/// the process result must never wait forever on a descendant that inherited a pipe.
+fn join_with_deadline<T>(handle: std::thread::JoinHandle<T>, grace: Duration) -> Option<T> {
+    let deadline = Instant::now() + grace;
+    while !handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    if handle.is_finished() {
+        handle.join().ok()
+    } else {
+        None
+    }
+}
+
 /// The single blocking core: permit lifetime is owned by the caller, while this function owns
 /// spawn, concurrent drain, deadline/cancellation polling, and terminate-before-join teardown.
 fn run_blocking(spec: ProcessSpec, cancel_flag: Arc<AtomicBool>) -> Result<ProcessResult, ProcessError> {
@@ -861,10 +875,10 @@ fn run_blocking(spec: ProcessSpec, cancel_flag: Arc<AtomicBool>) -> Result<Proce
         Err(reason) => failure = Some(reason),
     }
     if let Some(handle) = stdin_handle {
-        match handle.join() {
-            Ok(Ok(written)) => result.stdin_written = written,
-            Ok(Err(reason)) => result.cleanup_error = Some(format!("stdin writer failed: {reason}")),
-            Err(_) => result.cleanup_error = Some(String::from("the stdin writer thread panicked")),
+        match join_with_deadline(handle, Duration::from_millis(100)) {
+            Some(Ok(written)) => result.stdin_written = written,
+            Some(Err(reason)) => result.cleanup_error = Some(format!("stdin writer failed: {reason}")),
+            None => result.cleanup_error = Some(String::from("the stdin writer did not finish after child termination")),
         }
     }
     result.duration = started.elapsed();
@@ -1111,5 +1125,18 @@ mod tests {
         }
         assert_eq!(ACTIVE_PROCESSES.active(), 0, "the cancelled blocking core did not release its permit");
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn deadline_join_does_not_wait_for_a_blocked_worker() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let blocked = std::thread::spawn(move || {
+            receiver.recv().expect("release blocked worker");
+            7
+        });
+        assert!(join_with_deadline(blocked, Duration::from_millis(2)).is_none());
+        sender.send(()).expect("release worker");
+        let finished = std::thread::spawn(|| 7);
+        assert_eq!(join_with_deadline(finished, Duration::from_secs(1)), Some(7));
     }
 }
