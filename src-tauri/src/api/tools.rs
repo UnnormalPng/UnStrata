@@ -934,6 +934,7 @@ pub(crate) struct CowStore {
 /// becomes what `undo_edit` can restore. The text is the human's own ask (internal nudges never
 /// change it), so one prompt - however many steps it runs - is one turn.
 pub(crate) fn note_prompt(state: &AppState, text: &str) {
+    let _txn = state.cow_txn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return;
@@ -948,11 +949,11 @@ pub(crate) fn note_prompt(state: &AppState, text: &str) {
 
 /// Take the snapshot before a write, once per file per turn: the first write of a turn keeps the
 /// bytes the turn started with. Answers with a note when the file is too large to hold.
-pub(crate) fn cow_snapshot(state: &AppState, path: &Path) -> Option<String> {
+fn cow_snapshot_unlocked(state: &AppState, path: &Path) -> Option<String> {
     let key = crate::win::path_key(path);
-    // The read is deliberately outside the mutex: a slow or locked file must not stall every other
-    // snapshot and prompt operation. The second containment check below still keeps the first
-    // snapshot when two callers race for the same path.
+    // The edit/undo caller holds `cow_txn` for the whole transaction. The smaller `cow` mutex is
+    // used only for map operations; the second containment check still keeps the first snapshot
+    // when two callers race for the same path.
     let bytes = match std::fs::read(path) {
         Ok(bytes) => Some(bytes),
         Err(why) if why.kind() == std::io::ErrorKind::NotFound => None,
@@ -982,6 +983,13 @@ pub(crate) fn cow_snapshot(state: &AppState, path: &Path) -> Option<String> {
             None
         }
     }
+}
+
+/// Snapshot through the transaction guard so direct callers cannot race an undo or turn rotation.
+#[cfg(test)]
+pub(crate) fn cow_snapshot(state: &AppState, path: &Path) -> Option<String> {
+    let _txn = state.cow_txn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    cow_snapshot_unlocked(state, path)
 }
 
 /// Record the bytes this host wrote, so `undo_edit` can tell "nobody moved since us" from
@@ -1071,6 +1079,7 @@ fn restore_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// the CoW buffer. The mtime refresh comes with the rename; a file somebody else edited since our
 /// write is refused, not clobbered, and named in `conflicts`.
 pub(crate) fn undo_edit(state: &AppState, _body: &[u8]) -> (Value, StatusCode) {
+    let _txn = state.cow_txn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let (mut previous, poisoned) = match state.cow.lock() {
         Ok(mut store) => (std::mem::take(&mut store.previous), false),
         Err(_) => (std::collections::HashMap::new(), true),
@@ -2953,8 +2962,49 @@ pub(crate) async fn tools_job_poll(state: &Arc<AppState>, body: &[u8]) -> (Value
     // Capture reads happen after the map guard is gone. A slow filesystem cannot block job_kill,
     // job completion, or another poll while this request is waiting for disk.
     if running {
-        answer["stdout"] = Value::String(last_n_lines(&read_tool_file(&out_path), JOB_POLL_TAIL_LINES));
-        answer["stderr"] = Value::String(last_n_lines(&read_tool_file(&err_path), JOB_POLL_TAIL_LINES));
+        let live_stdout = last_n_lines(&read_tool_file(&out_path), JOB_POLL_TAIL_LINES);
+        let live_stderr = last_n_lines(&read_tool_file(&err_path), JOB_POLL_TAIL_LINES);
+        // The child may settle while the unlocked capture read is in progress. Re-read the record
+        // before choosing the response: a settled record owns the final tails, not a deleted file.
+        let settled = {
+            let map = state.tools_jobs.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(job) = map.get(&job_id) else {
+                return (
+                    serde_json::json!({
+                        "exit_code": -1,
+                        "status": "error",
+                        "reason": format!("no background job named {job_id}; it settled and was reaped, or the id was mistyped"),
+                        "runner": "native",
+                    }),
+                    StatusCode::BAD_REQUEST,
+                );
+            };
+            if job.status == "running" {
+                None
+            } else {
+                Some((
+                    job.stdout_tail.clone(),
+                    job.stderr_tail.clone(),
+                    job.exit_code,
+                    job.duration_ms,
+                    job.status.clone(),
+                    job.reason.clone(),
+                ))
+            }
+        };
+        if let Some((stdout, stderr, exit_code, duration_ms, status, reason)) = settled {
+            answer["stdout"] = Value::String(stdout);
+            answer["stderr"] = Value::String(stderr);
+            answer["exit_code"] = Value::from(exit_code);
+            answer["duration_ms"] = Value::from(duration_ms);
+            answer["status"] = Value::String(status);
+            answer["reason"] = Value::String(reason);
+            let mut map = state.tools_jobs.lock().unwrap_or_else(|p| p.into_inner());
+            map.remove(&job_id);
+        } else {
+            answer["stdout"] = Value::String(live_stdout);
+            answer["stderr"] = Value::String(live_stderr);
+        }
     } else {
         // A settled job has served its last poll; drop it from the map so a long session does not
         // accumulate finished records (the waiting task already cleaned the capture files).
@@ -4067,6 +4117,7 @@ pub(crate) fn span_diff(before: &[String], edits: &[SpanEdit]) -> (String, usize
 /// The per-turn CoW buffer still keeps the turn-start snapshot for `undo_edit`; the batch snapshot is
 /// narrower on purpose - rolling a batch back must not undo edits from before the batch.
 pub(crate) fn multi_edit(state: &AppState, body: &[u8]) -> (Value, StatusCode) {
+    let _txn = state.cow_txn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let refusal = |reason: String, code: StatusCode| (serde_json::json!({ "status": "error", "reason": reason }), code);
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
@@ -4235,7 +4286,7 @@ fn multi_edit_file(state: &AppState, parsed: &Value) -> (Value, StatusCode) {
     }
     // The CoW snapshot rides before the first byte moves: the bytes as this turn found them, so a
     // failed batch or a next-turn `undo_edit` can put them back.
-    let cow_note = cow_snapshot(state, &path);
+    let cow_note = cow_snapshot_unlocked(state, &path);
     let allow_empty = parsed["allow_empty"].as_bool().unwrap_or(false);
     // The snapshot every edit is validated against, and the line ending the file actually uses. `lines()`
     // drops the carriage return of a CRLF file, so a rewrite that rejoined with bare newlines would
@@ -4383,6 +4434,7 @@ pub(crate) fn resolve_state_write_target(state: &AppState, raw: &str) -> Option<
 /// leaves the original bytes in place when it fails, the encoding read-back, and the same answer
 /// shape (`path`, `diff`, `adds`, `dels`, `editsApplied`) the edit card and the run ledger read.
 pub(crate) fn write_file(state: &AppState, body: &[u8]) -> (Value, StatusCode) {
+    let _txn = state.cow_txn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let refusal = |reason: String, code: StatusCode| (serde_json::json!({ "status": "error", "reason": reason }), code);
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
@@ -4437,7 +4489,7 @@ pub(crate) fn write_file(state: &AppState, body: &[u8]) -> (Value, StatusCode) {
     if size > SLICE_MAX_FILE_BYTES {
         return refusal(format!("{} is {size} bytes; a write is capped at {SLICE_MAX_FILE_BYTES} bytes", path.display()), StatusCode::from_u16(413).unwrap_or(StatusCode::BAD_REQUEST));
     }
-    let cow_note = cow_snapshot(state, &path);
+    let cow_note = cow_snapshot_unlocked(state, &path);
     let allow_empty = parsed["allow_empty"].as_bool().unwrap_or(false);
     let lines: Vec<String> = whole.lines().map(String::from).collect();
     let crlf = whole.contains("\r\n") || (!existed && content.contains("\r\n"));
@@ -5752,6 +5804,7 @@ fn newest_session_file(state: &AppState, session_id: Option<&str>) -> Option<Pat
 /// be written is a missing convenience, never a failed turn. Answers with the id, or None when
 /// the turn touched nothing checkpointable.
 pub(crate) fn save_turn_checkpoint(state: &AppState, session_id: Option<&str>) -> Option<String> {
+    let _txn = state.cow_txn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let root = tool_scope_root(state);
     let entries: Vec<(PathBuf, Option<Vec<u8>>, Option<Vec<u8>>)> = {
         let store = state.cow.lock().ok()?;
@@ -5836,6 +5889,7 @@ pub(crate) fn save_turn_checkpoint(state: &AppState, session_id: Option<&str>) -
 /// blobs survive the turns that still point at them by construction. The answer counts what went
 /// and what stayed.
 pub(crate) fn checkpoint_prune(state: &AppState, before_ms: u64) -> (Value, StatusCode) {
+    let _txn = state.cow_txn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if before_ms == 0 {
         return (
             serde_json::json!({ "status": "error", "reason": "the cutoff must be a birth time" }),
@@ -6001,6 +6055,7 @@ fn rollback_checkpoint(mutations: Vec<CheckpointMutation>) -> Vec<String> {
 /// containment and exclusion laws are re-checked at restore, so a checkpoint copied from
 /// another machine cannot write outside the workspace.
 pub(crate) fn restore_checkpoint(state: &AppState, id: &str, what: &str) -> (Value, StatusCode) {
+    let _txn = state.cow_txn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if !checkpoint_id_ok(id) {
         return (
             serde_json::json!({ "status": "error", "error": "the checkpoint id carries a path shape this host refuses" }),

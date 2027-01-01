@@ -565,6 +565,9 @@ pub struct AppState {
     /// last one. Per-`AppState` for the same honest-scoping reason as `reads`. `pub(crate)` because
     /// `CowStore` is a crate-internal type.
     pub(crate) cow: std::sync::Arc<std::sync::Mutex<api::tools::CowStore>>,
+    /// Serializes synchronous CoW/edit/checkpoint transactions. The data mutex is still only held
+    /// for map operations; this transaction guard is never held across an `.await`.
+    pub(crate) cow_txn: std::sync::Arc<std::sync::Mutex<()>>,
     /// The token this process minted at boot. A guarded route that receives the `X-UnStrata-Token`
     /// header must see exactly this value; a value from an earlier boot is refused. The window reads
     /// it through the `get_boot_token` IPC command, so the value never sits in a file and never
@@ -635,6 +638,7 @@ impl AppState {
             watched: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             reads: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             cow: std::sync::Arc::new(std::sync::Mutex::new(api::tools::CowStore::default())),
+            cow_txn: std::sync::Arc::new(std::sync::Mutex::new(())),
             boot_token: api::new_boot_token(),
             headless_shutdown: None,
             webview: std::sync::Mutex::new(None),
