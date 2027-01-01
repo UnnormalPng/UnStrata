@@ -293,6 +293,15 @@ pub fn resume_plan(part_len: u64, have: Option<&PartSidecar>, want: &PartSidecar
     }
 }
 
+fn fragment_len(path: &Path) -> Result<u64, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(meta.len()),
+        Ok(_) => Err(String::from("the download fragment is not a regular file")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(format!("the fragment could not be measured: {err}")),
+    }
+}
+
 fn strong_etag(value: &str) -> bool {
     let value = value.trim();
     !value.is_empty() && !value.starts_with("W/") && !value.starts_with("w/")
@@ -347,7 +356,7 @@ pub fn content_range_facts(header: &str) -> Option<(u64, u64, Option<u64>)> {
     let (range, total) = spec.split_once('/')?;
     let total = match total.trim() {
         "*" => None,
-        t => t.trim().parse::<u64>().ok(),
+        t => Some(t.trim().parse::<u64>().ok()?),
     };
     let (first, last) = range.split_once('-')?;
     let first = first.trim().parse::<u64>().ok()?;
@@ -431,7 +440,7 @@ pub async fn stream_resume(
     {
         return Err(String::from("the download fragment, sidecar or log path is a reparse point"));
     }
-    let part_len = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    let part_len = fragment_len(part)?;
     let have = sidecar_read(meta);
     let (mut start, mut reuse) = resume_plan(part_len, have.as_ref(), want);
     if reuse && !resume_reuse_allowed(have.as_ref(), want) {
@@ -519,7 +528,7 @@ pub async fn stream_resume(
         match range_outcome(status, offset, want.expected_size) {
             RangeOutcome::AlreadyWhole => {
                 drop(out);
-                let len = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+                let len = fragment_len(part)?;
                 return Ok(len);
             }
             RangeOutcome::Refused => {
@@ -1129,6 +1138,15 @@ mod tests {
     }
 
     #[test]
+    fn fragment_measurement_distinguishes_missing_from_invalid_targets() {
+        let tmp = TmpDir::new("fragment-length");
+        assert_eq!(fragment_len(&tmp.0.join("missing.part")).expect("missing fragment"), 0);
+        let directory = tmp.0.join("directory.part");
+        std::fs::create_dir(&directory).expect("directory fixture");
+        assert!(fragment_len(&directory).is_err(), "a directory is not a download fragment");
+    }
+
+    #[test]
     fn weak_validators_only_resume_without_a_pinned_sha_when_they_are_strong() {
         let want = PartSidecar {
             repo: String::from("org/name"),
@@ -1196,6 +1214,8 @@ mod tests {
         assert_eq!(content_range_facts("items 0-9/10"), None, "a non-byte unit is not this shape");
         assert_eq!(content_range_facts("bytes abc/10"), None, "a non-numeric range is not this shape");
         assert_eq!(content_range_facts("garbage"), None);
+        assert_eq!(content_range_facts("bytes 0-9/abc"), None, "a malformed numeric total is not a wildcard");
+        assert_eq!(content_range_facts("bytes 0-9/"), None, "an empty total is not a wildcard");
     }
 
     #[test]
@@ -1206,6 +1226,7 @@ mod tests {
         assert!(partial_range_error(5000, 10000, Some("bytes 5000-9999/*")).is_none(), "a wildcard total remains compatible and is checked at completion");
         assert!(partial_range_error(5000, 10000, Some("bytes 5000-10000/10000")).is_some(), "the range cannot extend past the file");
         assert!(partial_range_error(5000, 10000, Some("bytes 5000-9999/10001")).is_some(), "a contradictory numeric total is refused");
+        assert!(partial_range_error(5000, 10000, Some("bytes 5000-9999/abc")).is_some(), "a malformed total is not treated as a wildcard");
         assert!(partial_range_error(5000, 10000, Some("bytes 5000-9999/10000")).is_none());
         assert!(partial_range_error(5000, 0, Some("bytes 5000-9999/*")).is_none(), "unknown total sizes remain supported");
     }
