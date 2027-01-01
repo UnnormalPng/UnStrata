@@ -36,7 +36,7 @@ pub fn kv_element_rates(kv: &str) -> (f64, f64) {
 /// The KV shape read out of the weights file's own metadata, in ONE streaming pass. Nothing is
 /// buffered: the header is walked key by key and every value the shape does not need is skipped by
 /// seeking, so a metadata block that holds 248 320 token strings costs no memory and no copy. The walk
-/// stops as soon as the cache is sized, because the vocabulary that follows cannot change it.
+/// covers every declared key because later metadata can still change the cache shape.
 /// A file that cannot be parsed yields `None`: the launch then charges no KV and says so, instead
 /// of inventing a shape.
 ///
@@ -87,15 +87,10 @@ pub fn gguf_meta_walk<R: std::io::Read + std::io::Seek>(mut file: &mut R, file_l
     }
     let mut numbers: HashMap<String, u64> = HashMap::new();
     let mut arch = String::new();
-    let mut saw_tokenizer = false;
+    // Do not stop at the first apparently complete shape: a later stride or draft key can change it.
     for _ in 0..n_kv {
         let key = gguf_string(&mut file)?;
         let kind = gguf_u32(&mut file)?;
-        let is_tokenizer = key.starts_with("tokenizer.");
-        // The shape check costs a walk of everything read so far, so it runs only on a key that can
-        // change the answer: a number, the architecture name, or the first tokenizer entry. Re-resolving
-        // after every key would make a header with many keys cost the square of its size.
-        let mut shape_may_have_changed = false;
         match kind {
             8 => {
                 // Only the architecture name is ever copied. Every other string value is advanced
@@ -111,37 +106,19 @@ pub fn gguf_meta_walk<R: std::io::Read + std::io::Seek>(mut file: &mut R, file_l
                     let mut b = vec![0u8; len as usize];
                     gguf_fill(&mut file, &mut b)?;
                     arch = String::from_utf8(b).ok()?;
-                    shape_may_have_changed = true;
                 } else {
                     gguf_advance(&mut file, len, file_len)?;
                 }
             }
             4 | 5 => {
                 numbers.insert(key, u64::from(gguf_u32(&mut file)?));
-                shape_may_have_changed = true;
             }
             10 | 11 => {
                 numbers.insert(key, gguf_u64(&mut file)?);
-                shape_may_have_changed = true;
             }
             _ => {
                 gguf_skip(&mut file, kind, file_len, 0)?;
             }
-        }
-        if is_tokenizer {
-            saw_tokenizer = true;
-            shape_may_have_changed = true;
-        }
-        if !shape_may_have_changed {
-            continue;
-        }
-        // Stop once the cache is sized. The hybrid stride is read while it is still in front of the
-        // vocabulary; a file that never declares one stops at the first tokenizer key.
-        let shape = resolve_kv_shape(&numbers, &arch);
-        if !arch.is_empty() && shape.kv_layers() > 0 && shape.width_per_token_layer() > 0
-            && (shape.interval > 0 || saw_tokenizer)
-        {
-            break;
         }
     }
     let shape = resolve_kv_shape(&numbers, &arch);
@@ -1451,5 +1428,34 @@ mod short_read_tests {
         assert_eq!(shape.arch, "test");
         assert_eq!(shape.layers, 2);
         assert_eq!(shape.head_width(), 8);
+    }
+
+    #[test]
+    fn a_late_hybrid_interval_is_not_hidden_by_early_shape_resolution() {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&5u64.to_le_bytes());
+        key(&mut out, "tokenizer.ggml.tokens");
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        key(&mut out, "test.block_count");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        key(&mut out, "test.attention.key_length");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        key(&mut out, "general.architecture");
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&4u64.to_le_bytes());
+        out.extend_from_slice(b"test");
+        key(&mut out, "test.full_attention_interval");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        let shape = gguf_meta_from_bytes(&out).expect("the complete header must be walked");
+        assert_eq!(shape.interval, 4, "a later interval key must not be skipped");
+        assert_eq!(shape.kv_layers(), 2, "eight blocks on a stride of four are two cache layers");
     }
 }
