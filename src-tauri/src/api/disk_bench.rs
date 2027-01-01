@@ -67,17 +67,20 @@ fn win_error() -> String {
 }
 
 /// Test the directory's write permission without creating, writing or deleting anything. Opening an
-/// existing directory with GENERIC_WRITE and BACKUP_SEMANTICS performs the Windows access check;
+/// existing directory with FILE_WRITE_DATA | FILE_APPEND_DATA and BACKUP_SEMANTICS performs the
+/// Windows access check;
 /// it does not prove that every later file creation will succeed, but it keeps the census read-only.
 fn is_writable(path: &str) -> bool {
     #[cfg(windows)]
     {
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_WRITE_DATA: u32 = 0x0002;
+        const FILE_APPEND_DATA: u32 = 0x0004;
         let name = wide(path);
         let handle = unsafe {
             CreateFileW(
                 name.as_ptr(),
-                GENERIC_WRITE,
+                FILE_WRITE_DATA | FILE_APPEND_DATA,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 std::ptr::null(),
                 OPEN_EXISTING,
