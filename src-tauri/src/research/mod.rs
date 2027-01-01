@@ -808,10 +808,11 @@ pub(crate) async fn start(state: &Arc<AppState>, body: &[u8]) -> (Value, StatusC
     let session_id_clone = session_id.clone();
     let job_id_clone = job_id.clone();
     let query_clone = query.clone();
+    // Construct the guard before spawning so task cancellation before its first poll also releases
+    // the claim through Drop.
+    let clear = CancelClearGuard::new(&state_clone, &session_id_clone, &job_id_clone, flag);
     tokio::spawn(async move {
-        // The guard clears the flag even if the run panics, so a crashed worker can never leave
-        // the job wedged as running.
-        let _clear = CancelClearGuard::new(&state_clone, &session_id_clone, &job_id_clone, flag);
+        let _clear = clear;
         match engine.run(&state_clone, &session_id_clone, &job_id_clone, &query_clone).await {
             Ok(job) => {
                 prune_jobs(&state_clone, &job.session_id, 20);
@@ -928,9 +929,9 @@ pub(crate) async fn resume(state: &Arc<AppState>, body: &[u8]) -> (Value, Status
     let state_clone = state.clone();
     let session_id_clone = session_id.clone();
     let job_id_clone = job_id.clone();
+    let clear = CancelClearGuard::new(&state_clone, &session_id_clone, &job_id_clone, flag);
     tokio::spawn(async move {
-        // The guard clears only this claim, even if the run panics.
-        let _clear = CancelClearGuard::new(&state_clone, &session_id_clone, &job_id_clone, flag);
+        let _clear = clear;
         match engine.run(&state_clone, &session_id_clone, &job_id_clone, &query_clone).await {
             Ok(_) => {
                 prune_jobs(&state_clone, &session_id_clone, 20);
@@ -1118,5 +1119,22 @@ mod tests {
         assert_eq!(failed.sources.len(), 1, "retained sources survive failure");
         assert_eq!(failed.report.as_deref(), Some("prior report"), "the prior report survives failure");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn aborted_research_task_releases_its_claim() {
+        let state = std::sync::Arc::new(crate::AppState::new(
+            std::path::PathBuf::from("/r"),
+            std::path::PathBuf::from("/data"),
+        ));
+        let (_, flag) = claim_job(&state, "s1", "j1", false).expect("claim");
+        let clear = CancelClearGuard::new(&state, "s1", "j1", flag);
+        let task = tokio::spawn(async move {
+            let _clear = clear;
+            std::future::pending::<()>().await;
+        });
+        task.abort();
+        let _ = task.await;
+        assert!(cancel_flag(&state, "s1", "j1").is_none(), "an unpolled task must not leave a live claim");
     }
 }
