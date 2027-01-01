@@ -1644,6 +1644,10 @@ fn is_broken_empty_row(row: &Value) -> bool {
     if row.get("error").map(|v| !v.is_null()).unwrap_or(false) {
         return false;
     }
+    // A tool-call-only assistant turn has no prose, but its structured calls are still a real turn.
+    if row["tool_calls"].as_array().map(|calls| !calls.is_empty()).unwrap_or(false) {
+        return false;
+    }
     // Fix 5 (2026-11-24): the count is read under both spellings. The closing frame of a stream and the
     // transcript write say `tokensOut`; the rows this check was written against said `tokens`. Reading
     // only the old key made every new row look tokenless, so an answer that cost 12 tokens but carried

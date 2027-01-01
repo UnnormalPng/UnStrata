@@ -1248,6 +1248,33 @@
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_tool_call_only_assistant_row_is_not_dropped_as_broken() {
+        let (state, dir) = temp_state("tool-call-row");
+        let body = serde_json::json!({
+            "id": "chat-tool-call",
+            "title": "Tool call transcript",
+            "messages": [
+                { "role": "user", "content": "read the file" },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        { "id": "call-1", "function": { "name": "read_file", "arguments": "{\"path\":\"note.md\"}" } }
+                    ],
+                    "finish_reason": "tool_calls"
+                }
+            ]
+        });
+        let Reply::Json(value, _) = save_session(body, &state) else { panic!("the save answers with a body") };
+        assert_eq!(value["written"], true, "a tool-call turn is a real transcript row");
+        assert_eq!(value["droppedBroken"], 0, "tool calls are not broken empty answers");
+        assert_eq!(value["messages"], 2, "the user and tool-call rows both survive");
+        let session = read_session(&state, "chat-tool-call").expect("the saved session reads").expect("the session exists");
+        assert_eq!(session["messages"][1]["tool_calls"][0]["function"]["name"].as_str(), Some("read_file"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Fix 7 (2026-11-24): `now_iso` answered a bare epoch-millisecond count while its name, the fields
     /// it writes and every reader on the screen said ISO-8601 - `Date.parse("1764000000000")` is NaN, so
     /// the rail's relative clock read zero for every host row. The calendar walk is std-only, so it is
