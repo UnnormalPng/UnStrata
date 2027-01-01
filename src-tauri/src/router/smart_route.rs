@@ -299,20 +299,29 @@ pub fn note_read(ledger: &mut ReadLedger, key: String, stamp: u64) -> bool {
 /// The anti-loop guard for one turn: how often the model has already asked for this exact (tool name,
 /// arguments) pair. A fourth identical request in a turn is not progress, it is the model re-asking
 /// the host, and that is what burns a whole context window without doing any work.
+pub const TURN_TOTAL_STEP_LIMIT: u32 = 256;
+
 pub struct TurnGuard {
     pub counts: HashMap<String, u32>,
+    pub total_steps: u32,
 }
 
 pub fn claim(guard: &mut TurnGuard, name: String, args: String) -> bool {
     const REPEAT_LIMIT: u32 = 3;
     const GUARD_MAX: usize = 256;
-    if guard.counts.len() >= GUARD_MAX {
-        guard.counts.clear();
+    if guard.total_steps >= TURN_TOTAL_STEP_LIMIT {
+        return true;
     }
     let fp = args_fingerprint(args.as_str());
     let key = format!("{}#{}", name, fp);
+    // A full map refuses a new distinct call instead of clearing the counters and letting a
+    // repeated call start over. Existing entries keep their step budget.
+    if guard.counts.len() >= GUARD_MAX && !guard.counts.contains_key(&key) {
+        return true;
+    }
     let older = guard.counts.get(&key).map(|older| *older).unwrap_or(0);
-    let next = older + 1;
+    let next = older.saturating_add(1);
+    guard.total_steps = guard.total_steps.saturating_add(1);
     guard.counts.insert(key.clone(), next);
     next > REPEAT_LIMIT
 }
@@ -355,22 +364,25 @@ pub fn claim_now(state: &crate::AppState, session_id: &str, turn_id: &str, name:
     let key = (session_id.to_string(), turn_id.to_string());
     let mut guards = match state.turn_guards.lock() { Ok(guard) => guard, Err(_) => return false };
     if guards.len() >= 256 && !guards.contains_key(&key) {
-        guards.clear();
+        return true;
     }
-    let guard = guards.entry(key).or_insert_with(|| TurnGuard { counts: HashMap::new() });
+    let guard = guards.entry(key).or_insert_with(|| TurnGuard { counts: HashMap::new(), total_steps: 0 });
     claim(guard, name, args)
 }
 
-/// Start a turn: the anti-loop window belongs to one exchange, so the counts are dropped when the
-/// host is told a new turn opened. The read ledger keeps its entries on purpose - an unchanged file
-/// is still unchanged in the next turn, and that is the repeat worth not sending twice.
+/// Open a turn without erasing an active exchange's counters. A new `(sessionId, turnId)` gets a
+/// fresh entry; seeing the same pair again is a tool-loop continuation, not a new turn. The map is
+/// bounded, and a full map refuses new tracking rather than clearing repeat evidence.
 pub fn begin_turn(state: &crate::AppState, session_id: &str, turn_id: &str) {
     if session_id.trim().is_empty() || turn_id.trim().is_empty() {
         return;
     }
     let key = (session_id.to_string(), turn_id.to_string());
     if let Ok(mut guards) = state.turn_guards.lock() {
-        guards.remove(&key);
+        if guards.len() >= 256 && !guards.contains_key(&key) {
+            return;
+        }
+        guards.entry(key).or_insert_with(|| TurnGuard { counts: HashMap::new(), total_steps: 0 });
     }
 }
 
@@ -467,7 +479,7 @@ mod guards {
 
     #[test]
     fn the_anti_loop_guard_stops_at_the_fourth_identical_call_it_never_makes() {
-        let mut guard = TurnGuard { counts: HashMap::new() };
+        let mut guard = TurnGuard { counts: HashMap::new(), total_steps: 0 };
         assert!(!claim(&mut guard, "read_slice".to_string(), "{oops".to_string()), "first ask runs");
         assert!(!claim(&mut guard, "read_slice".to_string(), "{oops".to_string()), "second ask runs");
         assert!(!claim(&mut guard, "read_slice".to_string(), "{oops".to_string()), "third ask runs");
@@ -489,7 +501,34 @@ mod guards {
         assert!(super::claim_now(&state, "session-a", "turn-a", String::from("read"), String::from("args")));
         assert!(!super::claim_now(&state, "session-b", "turn-a", String::from("read"), String::from("args")), "another turn has its own count");
         super::begin_turn(&state, "session-a", "turn-a");
-        assert!(!super::claim_now(&state, "session-a", "turn-a", String::from("read"), String::from("args")), "opening a turn resets only that turn");
+        assert!(super::claim_now(&state, "session-a", "turn-a", String::from("read"), String::from("args")), "reusing a turn keeps the fourth-call block");
+    }
+
+    #[test]
+    fn reused_turn_ids_preserve_counters_and_full_maps_fail_closed() {
+        let state = crate::AppState::new(std::env::temp_dir(), std::env::temp_dir());
+        for _ in 0..3 {
+            assert!(!super::claim_now(&state, "session-a", "turn-a", String::from("read"), String::from("args")));
+        }
+        super::begin_turn(&state, "session-a", "turn-a");
+        assert!(super::claim_now(&state, "session-a", "turn-a", String::from("read"), String::from("args")), "the fourth identical call is still blocked");
+        let full_state = crate::AppState::new(std::env::temp_dir(), std::env::temp_dir());
+        for index in 0..256 {
+            assert!(!super::claim_now(&full_state, &format!("session-{index}"), "turn", String::from("read"), String::from("args")));
+        }
+        assert!(super::claim_now(&full_state, "new-session", "new-turn", String::from("read"), String::from("args")), "a full map refuses instead of resetting evidence");
+        assert_eq!(full_state.turn_guards.lock().expect("guard map").len(), 256);
+    }
+
+    #[test]
+    fn the_turn_total_step_budget_stops_distinct_calls() {
+        let mut guard = TurnGuard { counts: HashMap::new(), total_steps: 0 };
+        for index in 0..super::TURN_TOTAL_STEP_LIMIT {
+            assert!(!claim(&mut guard, String::from("read"), format!("{index}")));
+        }
+        assert!(claim(&mut guard, String::from("read"), String::from("after-budget")));
+        assert_eq!(guard.total_steps, super::TURN_TOTAL_STEP_LIMIT);
+        assert!(guard.counts.len() <= 256);
     }
 
     #[test]

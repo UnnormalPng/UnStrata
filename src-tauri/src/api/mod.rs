@@ -29,10 +29,45 @@ pub(crate) use tokio::net::TcpListener;
 pub(crate) use tokio::time::Duration;
 
 pub(crate) const BUFFERED_TIMEOUT: Duration = Duration::from_secs(20);
-/// A stream is guarded per chunk, not per request. A whole-request ceiling cut a long answer at 300 s
-/// even though the engine was still producing tokens, so the stream clients carry no total timeout:
-/// this is how long a stream may go without a single chunk arriving before it is cut as silent.
-pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+// Inference budgets come from the persisted preferences on every request. The old fixed header,
+// buffered-body, and stream-idle constants must not remain as hidden inference ceilings.
+fn optional_timeout(seconds: u64) -> Option<Duration> {
+    if seconds == 0 { None } else { Some(Duration::from_secs(seconds)) }
+}
+
+pub(crate) fn response_timeout(state: &Arc<AppState>) -> Option<Duration> {
+    let prefs = compat::prefs_snapshot(state);
+    optional_timeout(compat::pref_timeout_seconds(
+        &prefs,
+        "responseTimeoutSec",
+        compat::DEFAULT_RESPONSE_TIMEOUT_SEC,
+    ))
+}
+
+pub(crate) fn stream_idle_timeout(state: &Arc<AppState>) -> Option<Duration> {
+    let prefs = compat::prefs_snapshot(state);
+    optional_timeout(compat::pref_timeout_seconds(
+        &prefs,
+        "streamIdleTimeoutSec",
+        compat::DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
+    ))
+}
+
+pub(crate) fn inference_timeouts(state: &Arc<AppState>) -> (Option<Duration>, Option<Duration>) {
+    let prefs = compat::prefs_snapshot(state);
+    (
+        optional_timeout(compat::pref_timeout_seconds(
+            &prefs,
+            "responseTimeoutSec",
+            compat::DEFAULT_RESPONSE_TIMEOUT_SEC,
+        )),
+        optional_timeout(compat::pref_timeout_seconds(
+            &prefs,
+            "streamIdleTimeoutSec",
+            compat::DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
+        )),
+    )
+}
 /// A bridge that is not listening must refuse in under a second. Without this a port that is
 /// filtered instead of refused held the handler for the whole read timeout.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
@@ -381,10 +416,71 @@ impl hyper::body::Body for BufBody {
     }
 }
 
+/// The upstream error type carries transport failures and the injectable idle deadline separately.
+#[derive(Debug)]
+pub(crate) enum UpstreamStreamError {
+    Transport(reqwest::Error),
+    IdleTimeout(Duration),
+}
+
+impl std::fmt::Display for UpstreamStreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(err) => write!(f, "{err}"),
+            Self::IdleTimeout(timeout) => write!(f, "upstream stream idle timed out after {} s", timeout.as_secs()),
+        }
+    }
+}
+
+impl From<reqwest::Error> for UpstreamStreamError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Transport(err)
+    }
+}
+
+pub(crate) type UpstreamStream = Pin<Box<dyn Stream<Item = Result<Bytes, UpstreamStreamError>> + Send>>;
+
+struct IdleStreamState {
+    inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    timeout: Option<Duration>,
+    finished: bool,
+}
+
+/// Re-arm one idle deadline for each upstream chunk. `None` is truly unlimited: the body still
+/// polls Stop and client disconnect through its existing guards, and dropping the wrapper drops the
+/// underlying response stream.
+pub(crate) fn idle_timeout_stream(
+    inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    timeout: Option<Duration>,
+) -> UpstreamStream {
+    Box::pin(futures::stream::unfold(
+        IdleStreamState { inner, timeout, finished: false },
+        |mut state| async move {
+            if state.finished {
+                return None;
+            }
+            let next = match state.timeout {
+                Some(timeout) => tokio::select! {
+                    item = state.inner.next() => item.map(|result| result.map_err(UpstreamStreamError::from)),
+                    _ = tokio::time::sleep(timeout) => {
+                        state.finished = true;
+                        Some(Err(UpstreamStreamError::IdleTimeout(timeout)))
+                    }
+                },
+                None => state.inner.next().await.map(|result| result.map_err(UpstreamStreamError::from)),
+            };
+            match next {
+                Some(item) => Some((item, state)),
+                None => None,
+            }
+        },
+    ))
+}
+
 /// Pass-through body for the token stream. Frames leave as they arrive; the abort flag ends the
 /// stream on the next poll so Stop never waits for the engine to finish on its own.
 pub(crate) struct StreamedBody {
-    inner: Option<Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>>,
+    inner: Option<UpstreamStream>,
     state: Arc<AppState>,
     ticket: crate::StreamTicket,
     done: bool,
@@ -437,7 +533,9 @@ impl hyper::body::Body for StreamedBody {
             }
             Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
             Poll::Ready(Some(Err(err))) => {
-                this.inner = None;
+                if let Some(inner) = this.inner.take() {
+                    abort_upstream(inner, &this.state);
+                }
                 this.done = true;
                 Poll::Ready(Some(Err(ApiError(err.to_string()))))
             }
@@ -497,7 +595,7 @@ pub(crate) fn streamed_body_for_test(
     session: &str,
 ) -> StreamedBody {
     StreamedBody {
-        inner: Some(inner),
+        inner: Some(idle_timeout_stream(inner, None)),
         state: state.clone(),
         ticket: state.open_stream(Some(session.to_string())),
         done: false,
@@ -512,8 +610,8 @@ pub(crate) fn streamed_body_for_test(
 /// nobody asked for. Then the engine is told to abort, so it stops producing tokens instead of
 /// writing into a socket that is already gone. Only a raise this process owns is cancelled; a
 /// foreign engine on 8080 is left alone, exactly as the rest of the host leaves it alone.
-pub(crate) fn abort_upstream(
-    inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+pub(crate) fn abort_upstream<E: Send + 'static>(
+    inner: Pin<Box<dyn Stream<Item = Result<Bytes, E>> + Send>>,
     state: &Arc<AppState>,
 ) {
     drop(inner);
@@ -942,7 +1040,24 @@ pub(crate) fn moe_plan_answer(state: &AppState, raw_model: String, ask: &Value) 
     // shard scan answers for any readable GGUF v3, so a dense file is priced too instead of refused.
     // A file neither reader can open is a 400, never a price invented from its length.
     let facts = crate::engine::moe_plan::gguf_facts(&path);
-    let scan = crate::engine::scan_model(&path);
+    let Some(parent) = path.parent() else {
+        return (
+            serde_json::json!({ "status": "error", "reason": "model path has no parent directory" }),
+            StatusCode::BAD_REQUEST,
+        );
+    };
+    let scan_roots = vec![parent.to_path_buf()];
+    let scan = crate::engine::gguf::scan_model_with_validator(&path, |candidate| {
+        crate::engine::confined_model_candidate(&scan_roots, &state.data_dir, candidate)
+    });
+    if scan.is_none() && crate::engine::gguf::shard_group_with_validator(&path, |candidate| {
+        crate::engine::confined_model_candidate(&scan_roots, &state.data_dir, candidate)
+    }).is_none() {
+        return (
+            serde_json::json!({ "status": "error", "reason": "weights shard group failed confinement validation" }),
+            StatusCode::BAD_REQUEST,
+        );
+    }
     if facts.is_none() && scan.is_none() {
         return (serde_json::json!({ "status": "error", "reason": "that file is not a GGUF v3 header this planner can read" }), StatusCode::BAD_REQUEST);
     }
@@ -1456,6 +1571,36 @@ pub(crate) struct RequestAuthDecision {
     pub origin_blocked: bool,
     pub token_blocked: bool,
     pub token_present: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GateDecision<R> {
+    AuthRefuse(R),
+    PlanRefuse,
+    Proceed,
+}
+
+/// Authentication is decided first. Plan Mode is consulted only for an authenticated request whose
+/// route policy actually needs the Plan Mode gate; an auth refusal never touches that closure.
+pub(crate) fn auth_then_plan_gate<R>(
+    auth: Result<(), R>,
+    policy: tools::PlanRoutePolicy,
+    check_plan_mode: impl FnOnce() -> bool,
+) -> GateDecision<R> {
+    if let Err(refusal) = auth {
+        return GateDecision::AuthRefuse(refusal);
+    }
+    if matches!(
+        &policy,
+        tools::PlanRoutePolicy::Allow | tools::PlanRoutePolicy::InspectBody
+    ) {
+        return GateDecision::Proceed;
+    }
+    if check_plan_mode() {
+        GateDecision::PlanRefuse
+    } else {
+        GateDecision::Proceed
+    }
 }
 
 pub(crate) fn request_auth_decision(
@@ -2062,17 +2207,22 @@ pub(crate) async fn local_engine_answers(state: &AppState) -> bool {
     let launch = {
         let slot = state.engine_running.lock().unwrap_or_else(|p| p.into_inner());
         slot.as_ref().map(|running| {
-            (running.pid, running.launch_generation, running.intentional_stop.clone())
+            (
+                running.pid,
+                if running.port == 0 { engine::engine_port() } else { running.port },
+                running.launch_generation,
+                running.intentional_stop.clone(),
+            )
         })
     };
-    let Some((pid, generation, intentional_stop)) = launch else { return false; };
+    let Some((pid, port, generation, intentional_stop)) = launch else { return false; };
     if intentional_stop.load(std::sync::atomic::Ordering::Acquire) || !engine::launch_generation_is_current(generation) {
         return false;
     }
     if !engine::process_alive(pid) {
         return false;
     }
-    engine::port_open_async(engine::engine_port()).await && engine::port_owned_by_pid(pid)
+    engine::port_open_async(port).await && engine::port_owned_by_pid(pid, port)
 }
 
 /// State-aware liveness: external providers keep their existing endpoint probe, while embedded
@@ -2999,6 +3149,7 @@ async fn load_model_inner(state: Arc<AppState>, id: String) -> Response<BoxBody>
                 );
             }
             let pid = running.pid;
+            let bound_port = if running.port == 0 { engine::engine_port() } else { running.port };
             let lazy = running.lazy;
             // The weights fact is taken before `running` moves into the slot: this Load raised the
             // tree WITH weights, and the watcher stamps that fact when the engine answers. Without
@@ -3053,7 +3204,10 @@ async fn load_model_inner(state: Arc<AppState>, id: String) -> Response<BoxBody>
                 let claim_seq = engine::slot_cache::slot_claim_seq();
                 // The reason is read from the Engine log, not invented: a child that died mid-load is
                 // `Failed` with its exit number and the last lines it wrote, never a silent `Stopped`.
-                let (phase, reason) = engine::watch_ready_reason(pid, &log_path, model_gib, launch_generation, intentional_stop).await;
+                let (phase, reason) = engine::watch_ready_reason(pid, bound_port, &log_path, model_gib, launch_generation, intentional_stop).await;
+                if !engine::launch_generation_is_current(launch_generation) {
+                    return;
+                }
                 shared.mark_engine_up(phase == "Running");
                 note_raise_weights(phase, weights);
                 note_pack_first_run(&shared, &pack_engine_path, weights, phase, &reason);
@@ -3087,7 +3241,7 @@ async fn load_model_inner(state: Arc<AppState>, id: String) -> Response<BoxBody>
                 } else {
                     format!("The engine did not come up on {} (pid {pid}).\n{reason}", engine::engine_port())
                 };
-                println!("[unstrata_v2] engine watch -> {phase}");
+                if !crate::cli::term::engine_watch_quiet() { println!("[unstrata_v2] engine watch -> {phase}"); }
             });
             let mut payload = compat::library(&state);
             // The catalog names the model this action bound, but under a lazy raise nothing has
@@ -3145,6 +3299,7 @@ pub(crate) async fn restart_engine(state: &Arc<AppState>) -> Response<BoxBody> {
                 );
             }
             let pid = running.pid;
+            let bound_port = if running.port == 0 { engine::engine_port() } else { running.port };
             // The weights fact rides out of the restart too: a weightless restart stamps "no weights"
             // the moment the service answers, so the state never leans on the config's lazy word.
             let weights = running.weights;
@@ -3177,7 +3332,10 @@ pub(crate) async fn restart_engine(state: &Arc<AppState>) -> Response<BoxBody> {
             state.mark_engine_owned(pid);
             let shared = state.clone();
             tokio::spawn(async move {
-                let (phase, reason) = engine::watch_ready_reason(pid, &log_path, model_gib, launch_generation, intentional_stop).await;
+                let (phase, reason) = engine::watch_ready_reason(pid, bound_port, &log_path, model_gib, launch_generation, intentional_stop).await;
+                if !engine::launch_generation_is_current(launch_generation) {
+                    return;
+                }
                 shared.mark_engine_up(phase == "Running");
                 note_raise_weights(phase, weights);
                 note_pack_first_run(&shared, &pack_engine_path, weights, phase, &reason);
@@ -3452,6 +3610,7 @@ pub(crate) fn adopt_running(state: &Arc<AppState>, mut running: engine::Running)
         return cancelled_launch_payload();
     }
     let pid = running.pid;
+    let bound_port = if running.port == 0 { engine::engine_port() } else { running.port };
     let lazy = running.lazy;
     let weights = running.weights;
     // The scaled readiness clock rides with the raise: the watcher gets the shard-set size, so a
@@ -3508,7 +3667,10 @@ pub(crate) fn adopt_running(state: &Arc<AppState>, mut running: engine::Running)
     state.mark_engine_owned(pid);
     let shared = state.clone();
     tokio::spawn(async move {
-        let (phase, reason) = engine::watch_ready_reason(pid, &log_path, model_gib, launch_generation, intentional_stop).await;
+        let (phase, reason) = engine::watch_ready_reason(pid, bound_port, &log_path, model_gib, launch_generation, intentional_stop).await;
+        if !engine::launch_generation_is_current(launch_generation) {
+            return;
+        }
         shared.mark_engine_up(phase == "Running");
         note_pack_first_run(&shared, &pack_engine_path, weights, phase, &reason);
         // The host's own weights fact, stamped when the engine answers: a weights raise has its
@@ -3534,7 +3696,7 @@ pub(crate) fn adopt_running(state: &Arc<AppState>, mut running: engine::Running)
         } else {
             format!("The engine did not come up on {} (pid {pid}).\n{reason}", engine::engine_port())
         };
-        println!("[unstrata_v2] engine watch -> {phase}");
+        if !crate::cli::term::engine_watch_quiet() { println!("[unstrata_v2] engine watch -> {phase}"); }
     });
     payload
 }
@@ -3648,6 +3810,10 @@ pub(crate) fn desktop_visual_route_refusal(
 
 fn proxy_recovery_config(state: &Arc<AppState>, upstream_base: String) -> proxy_v1::RecoveryConfig {
     let mut config = proxy_v1::RecoveryConfig::new(upstream_base);
+    let (response_timeout, stream_idle_timeout) = inference_timeouts(state);
+    config.response_timeout = response_timeout;
+    config.stream_idle_timeout = stream_idle_timeout;
+    config.abort_state = Some(state.clone());
     config.shutdown = state.headless_shutdown.as_ref().map(|sender| sender.subscribe());
     let restart_state = state.clone();
     let restart: proxy_v1::RestartHook = Arc::new(move || {
@@ -3713,6 +3879,117 @@ pub(crate) fn resolve_engine_weights(state: &AppState, requested: &str) -> Optio
     Some(canonical.to_string_lossy().to_string())
 }
 
+fn plan_normalize_config_text(raw: &str) -> String {
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let normalized = stripped.replace('/', "\\");
+    if cfg!(windows) {
+        normalized.to_ascii_lowercase()
+    } else {
+        normalized
+    }
+}
+
+fn plan_config_value_matches(key: &str, incoming: &Value, persisted: &Value) -> bool {
+    match (incoming, persisted) {
+        (Value::String(left), Value::String(right)) if key == "model_path" => {
+            plan_normalize_config_text(left) == plan_normalize_config_text(right)
+        }
+        _ => incoming == persisted,
+    }
+}
+
+/// Parse one engine config document with at most one UTF-8 BOM removed.
+pub(crate) fn parse_engine_config_text(text: &str) -> Option<Value> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    serde_json::from_str::<Value>(text).ok().filter(|value| value.is_object())
+}
+
+/// Pure Plan Mode start eligibility. `requested_model` is the already-confined resolved path, or
+/// None when the request did not supply a resolvable model. Raw bytes are parsed here, before any
+/// Value::Null fallback, so malformed JSON can never look like an empty start request.
+fn plan_mode_engine_config_read_safe(state: &AppState) -> bool {
+    let path = std::env::var_os("UNSTRATA_V2_ENGINE_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.data_dir.join(engine::RUN_CONFIG_FILE));
+    match std::fs::read_to_string(&path) {
+        Ok(text) => parse_engine_config_text(&text).is_some(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+pub(crate) fn plan_mode_start_eligible(
+    raw: &[u8],
+    persisted: &Value,
+    persisted_model: Option<&str>,
+    requested_model: Option<&str>,
+) -> Result<(), String> {
+    // Check the persisted document before the empty-body shortcut so a corrupt config cannot be
+    // mistaken for an allowed weightless start.
+    if !persisted.is_object() {
+        return Err(String::from("persisted engine config is not an object"));
+    }
+    let text = std::str::from_utf8(raw).map_err(|_| String::from("engine start body is not UTF-8"))?;
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    let value: Value = serde_json::from_str(text).map_err(|_| String::from("engine start body is malformed JSON"))?;
+    let Some(object) = value.as_object() else {
+        return Err(String::from("engine start body must be a JSON object"));
+    };
+    for (key, incoming) in object {
+        if key == "model" {
+            if incoming.is_null() {
+                // null is the weightless spelling of an omitted model, not a request to retain or
+                // switch weights. Sibling fields still use the existing persisted-value checks.
+                continue;
+            }
+            let Some(requested) = incoming.as_str() else {
+                return Err(String::from("engine start model must be a string or null"));
+            };
+            if requested.trim().is_empty() {
+                return Err(String::from("engine start model must not be empty"));
+            }
+            let Some(requested) = requested_model else {
+                return Err(String::from("engine start model is outside the confined model roots"));
+            };
+            let Some(persisted_model) = persisted_model else {
+                return Err(String::from("Plan Mode cannot configure a new model"));
+            };
+            if plan_normalize_config_text(requested) != plan_normalize_config_text(persisted_model) {
+                return Err(String::from("Plan Mode cannot switch the persisted model"));
+            }
+            continue;
+        }
+        let Some(persisted_value) = persisted.get(key) else {
+            return Err(String::from("Plan Mode cannot add engine config fields"));
+        };
+        if !plan_config_value_matches(key, incoming, persisted_value) {
+            return Err(String::from("Plan Mode cannot change persisted engine config fields"));
+        }
+    }
+    Ok(())
+}
+
+/// Pure Plan Mode launch choice. The caller has already checked that an explicit requested model is
+/// the persisted model; an empty body or model=null deliberately stays weightless. The actual API
+/// uses String paths, so this helper returns Option<String> rather than forcing a PathBuf conversion.
+pub(crate) fn plan_mode_start_launch_decision(
+    persisted_model: Option<&str>,
+    persisted_confined: Option<&str>,
+    requested_model: Option<&str>,
+) -> (Option<String>, bool) {
+    let weights = match (persisted_model, requested_model) {
+        (Some(persisted), Some(requested))
+            if plan_normalize_config_text(persisted) == plan_normalize_config_text(requested) =>
+        {
+            persisted_confined.map(str::to_string)
+        }
+        _ => None,
+    };
+    (weights, true)
+}
+
 pub(crate) async fn route(mut req: Request<Incoming>, ui_root: Arc<PathBuf>, state: Arc<AppState>) -> Response<BoxBody> {
     let method = req.method().clone();
     let uri = req.uri().path().to_string();
@@ -3741,8 +4018,11 @@ pub(crate) async fn route(mut req: Request<Incoming>, ui_root: Arc<PathBuf>, sta
 
     // A preflight asks nothing of the app: no body is read, nothing runs, nothing is written to the
     // trail. Only an origin this app served gets an allow-origin echo, so a foreign page learns that
-    // it is foreign instead of being handed a wildcard.
+    // it is foreign instead of being handed a wildcard. The restored preflight path is unconditional
+    // in Build and Plan Mode; no Plan Mode authentication branch remains here.
     if method == Method::OPTIONS {
+        // guarded() has already applied the Plan Mode policy. Direct Build Mode preflights keep the
+        // original 204, Vary and Cache-Control behavior without reading a body or adding token auth.
         return preflight(req.headers(), bound_port);
     }
     if uri == "/admin/shutdown" {
@@ -3769,6 +4049,38 @@ pub(crate) async fn route(mut req: Request<Incoming>, ui_root: Arc<PathBuf>, sta
             if !token_matches(given, &state.boot_token) {
                 return token_rejected();
             }
+        }
+    }
+
+    // Plan Mode is a second gate after the route's own origin/token checks. Denied routes are
+    // rejected before the 32 MiB body buffer; allowed and body-inspected routes continue unchanged
+    // when Plan Mode is off.
+    let route_policy = tools::plan_mode_route_policy(method.as_str(), &uri);
+    let direct_auth_decision = request_auth_decision(
+        method.as_str(),
+        &uri,
+        req.headers(),
+        &state.boot_token,
+        bound_port,
+    );
+    let mut early_plan_active = None;
+    if !matches!(
+        &route_policy,
+        tools::PlanRoutePolicy::Allow | tools::PlanRoutePolicy::InspectBody
+    ) {
+        let active = tools::plan_mode_active(&state);
+        early_plan_active = Some(active);
+        if active {
+            if let Some(decision) = &direct_auth_decision {
+                return auth_refusal_response(decision);
+            }
+            return match route_policy {
+                tools::PlanRoutePolicy::DenyRefused => tools::plan_mode_refused(&uri),
+                tools::PlanRoutePolicy::DenyTool(tool) => {
+                    json(tools::plan_mode_tool_refusal(&tool), StatusCode::FORBIDDEN)
+                }
+                _ => unreachable!(),
+            };
         }
     }
 
@@ -3804,9 +4116,62 @@ pub(crate) async fn route(mut req: Request<Incoming>, ui_root: Arc<PathBuf>, sta
         Bytes::new()
     };
 
+    let plan_active = if matches!(&route_policy, tools::PlanRoutePolicy::Allow) {
+        None
+    } else {
+        Some(early_plan_active.unwrap_or_else(|| tools::plan_mode_active(&state)))
+    };
+    if let Some(active) = plan_active {
+        if active {
+            if let Some(decision) = &direct_auth_decision {
+                return auth_refusal_response(decision);
+            }
+        }
+    }
+    if uri == "/api/models/remote/check"
+        && tools::plan_mode_active(&state)
+        && !plan_mode_engine_config_read_safe(&state)
+    {
+        return tools::plan_mode_refused(&uri);
+    }
+    if matches!(plan_active, Some(true)) && matches!(&route_policy, tools::PlanRoutePolicy::InspectBody) {
+        match tools::plan_mode_body_policy(&uri, &body) {
+            tools::PlanRoutePolicy::Allow => {}
+            tools::PlanRoutePolicy::DenyRefused => return tools::plan_mode_refused(&uri),
+            tools::PlanRoutePolicy::DenyTool(tool) => {
+                return json(tools::plan_mode_tool_refusal(&tool), StatusCode::FORBIDDEN);
+            }
+            tools::PlanRoutePolicy::InspectBody => unreachable!(),
+        }
+    }
+    // Read-only vault doors still distinguish a human click from an AI tool call. Human objects
+    // without ai_tool_context keep their existing behavior; disallowed AI tools are refused here.
+    if matches!(
+            uri.as_str(),
+            "/api/vault/manifest"
+                | "/api/vault/read"
+                | "/api/vault/search"
+                | "/api/vault/links"
+        ) && tools::plan_mode_active(&state)
+    {
+        if let Some(tool) = tools::plan_mode_request_tool(method.as_str(), &uri, &body) {
+            if !tools::is_tool_allowed_in_plan_mode(&tool) {
+                return json(tools::plan_mode_tool_refusal(&tool), StatusCode::FORBIDDEN);
+            }
+        }
+    }
+
     // Raw drop-in V1 bypasses prompt.rs completely. The body above is still the exact wire byte
     // sequence; no prompt normalization, attachment pass, or slot-cache handover is invoked here.
     if proxy_v1::is_dropin_route(method.as_str(), &uri) {
+        // Raw V1 does not execute tools itself, but a client-supplied catalog must still obey the
+        // disk Plan Mode policy; a request's own "mode" field cannot re-enable write tools.
+        let proxy_plan_active = tools::plan_mode_active(&state);
+        let body = if proxy_plan_active {
+            tools::filter_tool_schemas_for_state(&state, body, true)
+        } else {
+            body
+        };
         if engine::backend_of(&state.exe_dir, &state.data_dir).0 == "external" {
             return json(
                 serde_json::json!({"error": {"message": "raw V1 passthrough is embedded-only", "type": "server_error"}}),
@@ -3834,13 +4199,6 @@ pub(crate) async fn route(mut req: Request<Incoming>, ui_root: Arc<PathBuf>, sta
     // check only reads modules-state.json; modular run has its own id-specific gate in modular_tools.
     if let Some((value, status)) = modules_registry::route_refusal(&state.data_dir, method.as_str(), &uri, &body) {
         return json(value, status);
-    }
-    if tools::plan_mode_active(&state) {
-        if let Some(tool) = tools::plan_mode_request_tool(method.as_str(), &uri, &body) {
-            if !tools::is_tool_allowed_in_plan_mode(&tool) {
-                return json(tools::plan_mode_tool_refusal(&tool), StatusCode::FORBIDDEN);
-            }
-        }
     }
     if let Some((value, status)) = desktop_visual_route_refusal(
         method.as_str(),
@@ -4553,7 +4911,7 @@ pub(crate) async fn route(mut req: Request<Incoming>, ui_root: Arc<PathBuf>, sta
             let outcome = tokio::task::spawn_blocking(move || {
                 let _guard = guard;
                 let mut runner = engine::pack_bench::PackBenchRunner::production(data_dir, exe_dir);
-                runner.run_request(request)
+                runner.run_http_request(request)
             }).await;
             match outcome {
                 Ok(Ok(records)) => json(serde_json::json!({ "ok": true, "records": records }), StatusCode::OK),
@@ -4924,6 +5282,74 @@ pub(crate) async fn route(mut req: Request<Incoming>, ui_root: Arc<PathBuf>, sta
             }
         }
         ("POST", "/api/engine/start") => {
+            let mut plan_launch_decision = None;
+            let plan_start = if tools::plan_mode_active(&state) {
+                // Read the selected config without run_config's corrupt-file backup writer. A malformed
+                // or unreadable config is refused rather than migrated during a Plan Mode start.
+                let config_path = std::env::var_os("UNSTRATA_V2_ENGINE_CONFIG")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| state.data_dir.join(engine::RUN_CONFIG_FILE));
+                let persisted = match std::fs::read_to_string(&config_path) {
+                    Ok(text) => match parse_engine_config_text(&text) {
+                        Some(value) => value,
+                        None => return tools::plan_mode_refused("/api/engine/start"),
+                    },
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        engine::default_launch_config()
+                    }
+                    Err(_) => return tools::plan_mode_refused("/api/engine/start"),
+                };
+                let persisted_model = engine::resolved_model_path(&persisted, &state.exe_dir);
+                let persisted_confined = persisted_model
+                    .as_deref()
+                    .and_then(|model| resolve_engine_weights(&state, model));
+                if persisted_model.is_some() && persisted_confined.is_none() {
+                    return tools::plan_mode_refused("/api/engine/start");
+                }
+                // The launch's ghost purge is the other possible engine_config rewrite. Refuse a
+                // missing persisted weight or draft rather than letting that purge change the file.
+                if persisted_model.as_deref().is_some_and(|model| !Path::new(model).is_file()) {
+                    return tools::plan_mode_refused("/api/engine/start");
+                }
+                if let Some(args) = persisted["args"].as_array() {
+                    if let Some(index) = args.iter().position(|arg| arg.as_str() == Some("--mtp")) {
+                        let missing = args
+                            .get(index + 1)
+                            .and_then(Value::as_str)
+                            .map(|model| {
+                                !Path::new(&engine::resolve_launch_path(model, &state.exe_dir)).exists()
+                            })
+                            .unwrap_or(false);
+                        if missing {
+                            return tools::plan_mode_refused("/api/engine/start");
+                        }
+                    }
+                }
+                let requested = serde_json::from_slice::<Value>(&body)
+                    .ok()
+                    .and_then(|value| value.get("model").and_then(Value::as_str).map(String::from));
+                let requested_confined = requested
+                    .as_deref()
+                    .and_then(|model| resolve_engine_weights(&state, model));
+                if plan_mode_start_eligible(
+                    &body,
+                    &persisted,
+                    persisted_confined.as_deref(),
+                    requested_confined.as_deref(),
+                )
+                .is_err()
+                {
+                    return tools::plan_mode_refused("/api/engine/start");
+                }
+                plan_launch_decision = Some(plan_mode_start_launch_decision(
+                    persisted_confined.as_deref(),
+                    persisted_confined.as_deref(),
+                    requested_confined.as_deref(),
+                ));
+                true
+            } else {
+                false
+            };
             // External backend: the server belongs to somebody else, so neither the memory gate nor
             // the subprocess applies. The host only points its proxy at the saved endpoint and
             // answers Running.
@@ -4967,9 +5393,15 @@ pub(crate) async fn route(mut req: Request<Incoming>, ui_root: Arc<PathBuf>, sta
             // `initiate_raise` path, so a start is recorded once whichever door it came through.
             // The Models screen may name the pack to load; a path that is not on disk is refused
             // by name rather than handed to the engine as a mystery failure.
-            let chosen: Option<String> = serde_json::from_slice::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from));
+            let chosen: Option<String> = if plan_start {
+                // The eligibility check already resolved the requested model. Use the persisted
+                // config in memory so no model-settings launch_apply or config rewrite occurs.
+                None
+            } else {
+                serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from))
+            };
             // The button may name the pack by its catalog id (`qwen3.8-flash-next-gyro-s-tq1_0`),
             // by the path the screen prints (`Release\models\...`) or by an absolute path. Every
             // form resolves against this release's own scan; a name with no file is refused by name
@@ -4991,23 +5423,29 @@ pub(crate) async fn route(mut req: Request<Incoming>, ui_root: Arc<PathBuf>, sta
                 },
                 None => None,
             };
+            let (weights, skip_launch_apply) = match plan_launch_decision {
+                Some(decision) => decision,
+                None => (weights, false),
+            };
             // Settings remembered for this model go into the launch config before the raise, so
             // pressing Load on a pack carries its own context / KV / sampling overrides.
-            if let Some(found) = weights.as_deref().and_then(|w| engine::model_settings_for(&state.data_dir, w)) {
-                let mut set = found["set"].clone();
-                if let Some(custom) = found["customArgs"].as_array().filter(|c| !c.is_empty()) {
-                    set["customArgs"] = Value::Array(custom.clone());
-                }
-                if set.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
-                    if let Err(reason) = engine::launch_apply(&state.exe_dir, &state.data_dir, &set) {
-                        return json(
-                            serde_json::json!({
-                                "status": "Stopped",
-                                "running": false,
-                                "note": format!("The settings saved for this model could not be applied: {reason}")
-                            }),
-                            StatusCode::BAD_REQUEST,
-                        );
+            if !skip_launch_apply {
+                if let Some(found) = weights.as_deref().and_then(|w| engine::model_settings_for(&state.data_dir, w)) {
+                    let mut set = found["set"].clone();
+                    if let Some(custom) = found["customArgs"].as_array().filter(|c| !c.is_empty()) {
+                        set["customArgs"] = Value::Array(custom.clone());
+                    }
+                    if set.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
+                        if let Err(reason) = engine::launch_apply(&state.exe_dir, &state.data_dir, &set) {
+                            return json(
+                                serde_json::json!({
+                                    "status": "Stopped",
+                                    "running": false,
+                                    "note": format!("The settings saved for this model could not be applied: {reason}")
+                                }),
+                                StatusCode::BAD_REQUEST,
+                            );
+                        }
                     }
                 }
             }
@@ -5150,10 +5588,12 @@ pub(crate) async fn route(mut req: Request<Incoming>, ui_root: Arc<PathBuf>, sta
             // embedded choice first; merely clearing EXTERNAL_BASE left the saved backend external and
             // sent the next provider-bound request to the local port instead.
             let was_external = engine::backend_of(&state.exe_dir, &state.data_dir).0 == "external";
-            if was_external {
+            if was_external && !tools::plan_mode_active(&state) {
                 if let Err(reason) = engine::backend_set(&state.data_dir, &serde_json::json!({ "backend": "embedded" })) {
                     return json(serde_json::json!({ "ok": false, "note": reason }), StatusCode::INTERNAL_SERVER_ERROR);
                 }
+            }
+            if was_external {
                 engine::set_external_key(None);
                 engine::set_model_override(None);
             }
@@ -5306,6 +5746,9 @@ pub(crate) async fn route(mut req: Request<Incoming>, ui_root: Arc<PathBuf>, sta
         // under a wall clock, and a failure goes back to the coder for a bounded fix. A run that still
         // fails is refused with the failure named.
         ("POST", "/api/roles/run") => {
+            if tools::plan_mode_active(&state) {
+                return tools::plan_mode_refused("/api/roles/run");
+            }
             let (answer, status) = sandbox::door(&state, body).await;
             json(answer, status)
         }
@@ -5740,7 +6183,11 @@ pub(crate) async fn route(mut req: Request<Incoming>, ui_root: Arc<PathBuf>, sta
             if tool == "llama-server" {
                 // An empty channel falls back to the channel the router would pick for this machine.
                 let channel = if channel.is_empty() {
-                    engine::default_channel(crate::hardware::cuda_available(), crate::hardware::gpu_vram_mib()).to_string()
+                    engine::default_channel_with_presence(
+                        crate::hardware::cuda_available(),
+                        crate::hardware::gpu_vram_mib(),
+                        crate::hardware::gpu_present(),
+                    ).to_string()
                 } else {
                     channel
                 };
@@ -6217,7 +6664,12 @@ pub(crate) async fn route(mut req: Request<Incoming>, ui_root: Arc<PathBuf>, sta
             )
         }
         _ if method == Method::GET && uri.starts_with("/api/models/thinking/") => {
-            let model = tools::percent_decode(&uri["/api/models/thinking/".len()..]);
+            let Some(model) = tools::percent_decode_strict(&uri["/api/models/thinking/".len()..]) else {
+                return json(
+                    serde_json::json!({ "ok": false, "error": "invalid model path encoding" }),
+                    StatusCode::BAD_REQUEST,
+                );
+            };
             json(engine::model_thinking(&state.exe_dir, &state.data_dir, model.as_str()), StatusCode::OK)
         }
         ("POST", "/api/models/preset/save") => {
@@ -6560,6 +7012,7 @@ pub(crate) async fn guarded(req: Request<Incoming>, ui: Arc<PathBuf>, state: Arc
     let path = req.uri().path().to_string();
     let bound_port = request_bound_port(&req);
     let trails = path.starts_with("/api/") || path.starts_with("/v1/") || path == "/metrics" || path == "/admin/shutdown";
+    let route_policy = tools::plan_mode_route_policy(method.as_str(), &path);
     // The CORS echo is decided from the request headers before the body is consumed: only an origin
     // this app served gets one, and the reply varies on it so a shared cache never hands a foreign
     // page this answer.
@@ -6582,35 +7035,13 @@ pub(crate) async fn guarded(req: Request<Incoming>, ui: Arc<PathBuf>, state: Arc
     // the window through the injected initialization script - so nothing outside this process and its
     // own page can present it. A FOREIGN origin stays refused whatever it carries: the firewall
     // answers first and never hints at the token, exactly as the live-socket test pins.
-    if let Some(decision) = request_auth_decision(
+    let auth_decision = request_auth_decision(
         method.as_str(),
         &path,
         req.headers(),
         &state.boot_token,
         bound_port,
-    ) {
-        // The body is drained before the refusal goes back: a request whose bytes were never read is
-        // dropped by the HTTP layer without an answer reaching the client, and a refusal the caller
-        // never sees is a refusal that reads as a timeout. The drain is bounded, because a client that
-        // announces a body and then stops writing would otherwise park this connection open forever -
-        // the same slow-socket shape the request body ceiling exists to stop.
-        use http_body_util::BodyExt;
-        let mut drained = req;
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(REFUSAL_DRAIN_MS),
-            async { while drained.body_mut().frame().await.is_some() {} },
-        )
-        .await;
-        if trails {
-            let status = if decision.origin_blocked || !decision.token_present { 403 } else { 401 };
-            let detail = serde_json::json!({ "method": method.as_str(), "path": path, "status": status });
-            state.audit.record(trail_kind(&path, status), &detail, now_ms());
-        }
-        // A no-origin request that carried a token and got it wrong hears the token answer - the
-        // harness needs to know its override did not land. One with no token at all hears the
-        // origin firewall's sentence, which now names the token door.
-        return Ok(auth_refusal_response(&decision));
-    }
+    );
     // Raw V1 has a separate drop-in security policy. It runs before any body or upstream work;
     // /api/* and /admin/* never enter this branch.
     if proxy_v1::is_dropin_route(method.as_str(), &path) {
@@ -6638,19 +7069,52 @@ pub(crate) async fn guarded(req: Request<Incoming>, ui: Arc<PathBuf>, state: Arc
         }
     }
 
-    // Wave 4: the Plan / Build law. A run in Plan mode is read-only at every door: the write and
-    // exec tools lose their schemas in the prompt (prepare_prompt), and a call to one of those
-    // doors is refused here whatever client asked - the window, an MCP bridge or a raw socket.
-    // The refusal sits after the auth gates so a foreign page still hears the firewall first.
-    if tools::plan_mode_active(&state)
-        && mutating_method(method.as_str())
-        && tools::PLAN_BANNED_PATHS.contains(&path.as_str())
-    {
-        if trails {
-            let detail = serde_json::json!({ "method": method.as_str(), "path": path, "status": 403 });
-            state.audit.record(trail_kind(&path, 403), &detail, now_ms());
+    // Authentication and raw-V1 security precede this pure decision. AuthRefuse never consults
+    // Plan Mode; PlanRefuse is produced only after an authenticated request needs the gate.
+    let auth: Result<(), RequestAuthDecision> = match auth_decision {
+        Some(decision) => Err(decision),
+        None => Ok(()),
+    };
+    let gate = auth_then_plan_gate(auth, route_policy.clone(), || tools::plan_mode_active(&state));
+    match gate {
+        GateDecision::AuthRefuse(decision) => {
+            // Preserve the original refusal status and bounded drain in both modes.
+            use http_body_util::BodyExt;
+            let mut drained = req;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(REFUSAL_DRAIN_MS),
+                async { while drained.body_mut().frame().await.is_some() {} },
+            )
+            .await;
+            if trails {
+                let status = if decision.origin_blocked || !decision.token_present { 403 } else { 401 };
+                let detail = serde_json::json!({ "method": method.as_str(), "path": path, "status": status });
+                state.audit.record(trail_kind(&path, status), &detail, now_ms());
+            }
+            return Ok(auth_refusal_response(&decision));
         }
-        return Ok(tools::plan_mode_refused(&path));
+        GateDecision::PlanRefuse => {
+            let response = match route_policy {
+                tools::PlanRoutePolicy::DenyRefused => tools::plan_mode_refused(&path),
+                tools::PlanRoutePolicy::DenyTool(tool) => {
+                    json(tools::plan_mode_tool_refusal(&tool), StatusCode::FORBIDDEN)
+                }
+                _ => unreachable!(),
+            };
+            if trails {
+                let detail = serde_json::json!({ "method": method.as_str(), "path": path, "status": 403 });
+                state.audit.record(trail_kind(&path, 403), &detail, now_ms());
+            }
+            use http_body_util::BodyExt;
+            let mut drained = req;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(REFUSAL_DRAIN_MS),
+                async { while drained.body_mut().frame().await.is_some() {} },
+            )
+            .await;
+            return Ok(response);
+        }
+        GateDecision::Proceed => {}
     }
     // Admit GUI inference before any prompt or role handler can claim or write Slot 0. The permit
     // stays in this function until the response body has been wrapped, so raw V1 cannot slip into
@@ -7441,8 +7905,20 @@ mod pass4b_tests {
         assert!(ADVERTISED_ROUTES.iter().any(|route| route.starts_with("/api/packs/bench")));
     }
 
+    #[test]
+    fn batch2a2_pack_bench_post_is_denied_in_plan_mode() {
+        assert_eq!(
+            crate::api::tools::plan_mode_route_policy("POST", "/api/packs/bench"),
+            crate::api::tools::PlanRoutePolicy::DenyRefused
+        );
+    }
+
     fn admin_headers(origin: Option<&str>, token: Option<&str>) -> hyper::HeaderMap {
         let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            "host",
+            HeaderValue::from_str(&format!("127.0.0.1:{}", crate::api_port())).expect("loopback host header"),
+        );
         if let Some(origin) = origin {
             headers.insert("origin", HeaderValue::from_str(origin).expect("origin header"));
         }
@@ -7450,6 +7926,34 @@ mod pass4b_tests {
             headers.insert("x-unstrata-token", HeaderValue::from_str(token).expect("token header"));
         }
         headers
+    }
+
+    #[test]
+    fn prefs_alias_has_the_same_auth_and_host_gates() {
+        let port = crate::api_port();
+        let token = "offline-test-token";
+        for method in ["GET", "POST"] {
+            for path in ["/api/ui/settings", "/api/prefs"] {
+                assert!(request_requires_boot_token(method, path));
+                let foreign = admin_headers(Some("https://foreign.invalid"), Some(token));
+                let decision = request_auth_decision(method, path, &foreign, token, port)
+                    .expect("a foreign Origin is refused on both preference paths");
+                assert!(decision.origin_blocked);
+                let missing = admin_headers(None, None);
+                let decision = request_auth_decision(method, path, &missing, token, port)
+                    .expect("a missing boot token is refused on both preference paths");
+                assert!(decision.token_blocked);
+                let valid = admin_headers(Some(&format!("http://127.0.0.1:{port}")), Some(token));
+                assert!(request_auth_decision(method, path, &valid, token, port).is_none());
+                let host_only = admin_headers(None, Some(token));
+                assert!(origin_guard_ok_for_port(&host_only, port));
+                let mut missing_host = host_only;
+                missing_host.remove("host");
+                assert!(!origin_guard_ok_for_port(&missing_host, port));
+            }
+        }
+        assert!(host_matches_bound_port(&format!("127.0.0.1:{port}"), port));
+        assert!(!host_matches_bound_port("127.0.0.1:1", port));
     }
 
     #[test]

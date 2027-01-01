@@ -25,6 +25,8 @@ const POLL_STEP: Duration = Duration::from_millis(20);
 pub(crate) enum EnvPolicy {
     /// Start with a safe OS base, then add only the named caller keys.
     Filtered(Vec<String>),
+    /// Copy only the named caller keys, with no implicit OS baseline.
+    StrictFiltered(Vec<String>),
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +66,11 @@ impl ProcessSpec {
 
     pub fn env_allowlist(mut self, keys: Vec<String>) -> Self {
         self.env = EnvPolicy::Filtered(keys);
+        self
+    }
+
+    pub fn strict_env_allowlist(mut self, keys: Vec<String>) -> Self {
+        self.env = EnvPolicy::StrictFiltered(keys);
         self
     }
 
@@ -381,14 +388,60 @@ fn filter_env(
     Ok(filtered)
 }
 
+fn filter_env_strict(
+    parent: &[(String, String)],
+    allowed: &[String],
+    overrides: &[(String, String)],
+) -> Result<Vec<(String, String)>, ProcessError> {
+    for key in allowed.iter().chain(overrides.iter().map(|(key, _)| key)) {
+        if !valid_key(key) {
+            return Err(ProcessError::InvalidSpec(String::from("an environment key is empty or invalid")));
+        }
+    }
+    let mut filtered: Vec<(String, String)> = Vec::new();
+    for (key, value) in parent {
+        let upper = key.to_ascii_uppercase();
+        if !allowed.iter().any(|candidate| candidate.eq_ignore_ascii_case(key))
+            || !valid_key(key)
+            || sensitive_key(&upper)
+            || upper.starts_with("UNSTRATA_V2_")
+            || upper.starts_with("LLAMA_ARG_")
+        {
+            continue;
+        }
+        if !filtered.iter().any(|(existing, _)| existing.eq_ignore_ascii_case(key)) {
+            filtered.push((key.clone(), value.clone()));
+        }
+    }
+    for (key, value) in overrides {
+        let upper = key.to_ascii_uppercase();
+        if sensitive_key(&upper)
+            || upper.starts_with("UNSTRATA_V2_")
+            || upper.starts_with("LLAMA_ARG_")
+            || !allowed.iter().any(|candidate| candidate.eq_ignore_ascii_case(key))
+        {
+            return Err(ProcessError::InvalidSpec(String::from("a strict environment override is not allowlisted")));
+        }
+        if let Some(existing) = filtered.iter_mut().find(|(candidate, _)| candidate.eq_ignore_ascii_case(key)) {
+            existing.1 = value.clone();
+        } else {
+            filtered.push((key.clone(), value.clone()));
+        }
+    }
+    Ok(filtered)
+}
+
 fn environment_for_spec(spec: &ProcessSpec) -> Result<Vec<(String, String)>, ProcessError> {
-    let allowed = match &spec.env {
-        EnvPolicy::Filtered(keys) => keys.clone(),
-    };
     let parent: Vec<(String, String)> = std::env::vars().collect();
-    let filtered = filter_env(&parent, &allowed, &spec.env_overrides)?;
+    let filtered = match &spec.env {
+        EnvPolicy::Filtered(keys) => filter_env(&parent, keys, &spec.env_overrides)?,
+        EnvPolicy::StrictFiltered(keys) => filter_env_strict(&parent, keys, &spec.env_overrides)?,
+    };
     #[cfg(target_os = "windows")]
     {
+        if matches!(&spec.env, EnvPolicy::StrictFiltered(_)) {
+            return Ok(filtered);
+        }
         let keys: Vec<String> = filtered.iter().map(|(key, _)| key.clone()).collect();
         return crate::win::build_filtered_env_for_command(&filtered, &keys, &spec.program.to_string_lossy())
             .map_err(ProcessError::InvalidSpec);
@@ -399,10 +452,13 @@ fn environment_for_spec(spec: &ProcessSpec) -> Result<Vec<(String, String)>, Pro
     }
 }
 
-/// Environment entry point for the persistent stdio probe, which cannot use a one-shot spec.
-pub(crate) fn environment_for_command(program: &Path, allowed: &[String]) -> Result<Vec<(String, String)>, String> {
-    let parent: Vec<(String, String)> = std::env::vars().collect();
-    filter_env(&parent, allowed, &[])
+/// Pure parent-map entry point for callers that already have an explicit environment slice.
+pub(crate) fn environment_from_parent_for_command(
+    parent: &[(String, String)],
+    program: &Path,
+    allowed: &[String],
+) -> Result<Vec<(String, String)>, String> {
+    filter_env(parent, allowed, &[])
         .and_then(|filtered| {
             #[cfg(target_os = "windows")]
             {
@@ -417,6 +473,63 @@ pub(crate) fn environment_for_command(program: &Path, allowed: &[String]) -> Res
             }
         })
         .map_err(|err| err.to_string())
+}
+
+/// Updater-only environment profile. The general command helper and MCP/tool policies stay unchanged;
+/// this slice adds only the Windows/profile/proxy/GPU variables needed by the self-relaunch hops.
+pub(crate) fn updater_environment_from_parent(
+    parent: &[(String, String)],
+    program: &Path,
+) -> Result<Vec<(String, String)>, String> {
+    const ESSENTIAL: &[&str] = &[
+        "SYSTEMROOT",
+        "WINDIR",
+        "PATH",
+        "PATHEXT",
+        "COMSPEC",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "USERPROFILE",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "COMMONPROGRAMFILES",
+        "COMMONPROGRAMFILES(X86)",
+        "TEMP",
+        "TMP",
+        "SYSTEMDRIVE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "ALLUSERSPROFILE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "ALL_PROXY",
+    ];
+    let mut allowed: Vec<String> = ESSENTIAL.iter().map(|key| String::from(*key)).collect();
+    for (key, _) in parent {
+        let upper = key.to_ascii_uppercase();
+        if !valid_key(key)
+            || sensitive_key(&upper)
+            || upper.starts_with("UNSTRATA_V2_")
+            || upper.starts_with("LLAMA_ARG_")
+        {
+            continue;
+        }
+        if ["WEBVIEW2_", "CUDA_", "GGML_CUDA_", "GGML_VK_", "VULKAN_", "VK_"]
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+        {
+            allowed.push(key.clone());
+        }
+    }
+    environment_from_parent_for_command(parent, program, &allowed)
+}
+
+/// Environment entry point for the persistent stdio probe, which cannot use a one-shot spec.
+pub(crate) fn environment_for_command(program: &Path, allowed: &[String]) -> Result<Vec<(String, String)>, String> {
+    let parent: Vec<(String, String)> = std::env::vars().collect();
+    environment_from_parent_for_command(&parent, program, allowed)
 }
 
 fn validate_spec(mut spec: ProcessSpec) -> Result<ProcessSpec, ProcessError> {
@@ -486,35 +599,141 @@ struct SpawnedChild {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn resolve_windows_program(program: &Path, env: &[(String, String)]) -> PathBuf {
-    let text = program.to_string_lossy();
-    if text.contains('/') || text.contains('\\') || text.contains(':') {
-        return program.to_path_buf();
-    }
-    let path = env.iter().find(|(key, _)| key.eq_ignore_ascii_case("PATH")).map(|(_, value)| value.as_str()).unwrap_or("");
-    for directory in path.split(';') {
-        let directory = directory.trim().trim_matches('"');
-        if directory.is_empty() {
-            continue;
+fn normalize_local_drive_path(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut components = path.components();
+    let drive = match components.next()? {
+        Component::Prefix(prefix) => {
+            let text = prefix.as_os_str().to_string_lossy();
+            let bytes = text.as_bytes();
+            if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                bytes[0] as char
+            } else if bytes.len() >= 6
+                && bytes[..4] == *b"\\\\?\\"
+                && bytes[4].is_ascii_alphabetic()
+                && bytes[5] == b':'
+            {
+                bytes[4] as char
+            } else {
+                return None;
+            }
         }
-        let candidate = Path::new(directory).join(program);
-        if candidate.is_file() {
-            return candidate.canonicalize().unwrap_or(candidate);
-        }
-        if program.extension().is_none() {
-            let exe_candidate = Path::new(directory).join(format!("{text}.exe"));
-            if exe_candidate.is_file() {
-                return exe_candidate.canonicalize().unwrap_or(exe_candidate);
+        _ => return None,
+    };
+    let mut normalized = PathBuf::from(format!("{drive}:\\"));
+    let mut root_seen = false;
+    for component in components {
+        match component {
+            Component::RootDir if !root_seen => root_seen = true,
+            Component::Normal(part) if root_seen => normalized.push(part),
+            Component::CurDir if root_seen => {}
+            Component::ParentDir | Component::Prefix(_) | Component::RootDir | Component::CurDir | Component::Normal(_) => {
+                return None;
             }
         }
     }
-    program.to_path_buf()
+    if !root_seen {
+        return None;
+    }
+    Some(normalized)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_path_key(path: &Path) -> Option<String> {
+    let normalized = normalize_local_drive_path(path)?;
+    Some(normalized.to_string_lossy().to_ascii_lowercase().trim_end_matches('\\').to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn safe_windows_path_entries(path_var: &str, cwd: &Path) -> Vec<PathBuf> {
+    let Some(cwd_key) = windows_path_key(cwd) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for raw in path_var.split(';') {
+        let raw = raw.trim();
+        let entry = if raw.starts_with('"') || raw.ends_with('"') {
+            if raw.len() < 2 || !raw.starts_with('"') || !raw.ends_with('"') {
+                continue;
+            }
+            &raw[1..raw.len() - 1]
+        } else {
+            raw
+        };
+        if entry.is_empty() || entry.contains('"') {
+            continue;
+        }
+        let Some(path) = normalize_local_drive_path(Path::new(entry)) else {
+            continue;
+        };
+        if windows_path_key(&path).as_deref() == Some(cwd_key.as_str()) {
+            continue;
+        }
+        entries.push(path);
+    }
+    entries
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn sanitize_windows_path(path_var: &str, cwd: &Path) -> String {
+    safe_windows_path_entries(path_var, cwd)
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+#[cfg(target_os = "windows")]
+fn windows_wrapper_program(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [".bat", ".cmd", ".com", ".ps1"].iter().any(|extension| lower.ends_with(extension))
+        || lower.contains(".bat:")
+        || lower.contains(".cmd:")
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn resolve_windows_program_in_cwd(program: &Path, env: &[(String, String)], cwd: &Path) -> PathBuf {
+    let text = program.to_string_lossy();
+    if windows_wrapper_program(&text) {
+        return PathBuf::new();
+    }
+    if text.contains('/') || text.contains('\\') || text.contains(':') {
+        let Some(path) = normalize_local_drive_path(program) else {
+            return PathBuf::new();
+        };
+        return if path.is_file() { path } else { PathBuf::new() };
+    }
+    let path = env
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("");
+    for directory in safe_windows_path_entries(path, cwd) {
+        let candidate = if program.extension().is_none() {
+            directory.join(format!("{text}.exe"))
+        } else {
+            directory.join(program)
+        };
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::new()
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn resolve_windows_program(program: &Path, env: &[(String, String)]) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("C:\\"));
+    resolve_windows_program_in_cwd(program, env, &cwd)
 }
 
 #[cfg(target_os = "windows")]
 fn spawn_child(spec: &ProcessSpec, env: &[(String, String)]) -> Result<SpawnedChild, ProcessError> {
     let stdin_mode = if spec.stdin.is_some() { crate::win::JobStdio::Piped } else { crate::win::JobStdio::Null };
-    let program = resolve_windows_program(&spec.program, env);
+    let program = resolve_windows_program_in_cwd(&spec.program, env, &spec.cwd);
+    if program.as_os_str().is_empty() {
+        return Err(ProcessError::Spawn(String::from("program could not be resolved to a safe absolute executable")));
+    }
     let mut child = crate::win::spawn_job_child(
         &program,
         &spec.args,
@@ -733,14 +952,15 @@ mod tests {
 
         std::fs::write(directory.join("fakegit.bat"), b"").expect("create fake bat");
         std::fs::write(directory.join("fakegit.cmd"), b"").expect("create fake cmd");
-        let scripts_only = resolve_windows_program(Path::new("fakegit"), &env);
+        let test_cwd = Path::new("C:\\unstrata-process-runner-test-cwd");
+        let scripts_only = resolve_windows_program_in_cwd(Path::new("fakegit"), &env, test_cwd);
 
         std::fs::write(directory.join("fakegit.exe"), b"").expect("create fake exe");
-        let resolved = resolve_windows_program(Path::new("fakegit"), &env);
-        let expected = directory.join("fakegit.exe").canonicalize().expect("canonicalize fake exe");
+        let resolved = resolve_windows_program_in_cwd(Path::new("fakegit"), &env, test_cwd);
+        let expected = directory.join("fakegit.exe");
         std::fs::remove_dir_all(&directory).expect("remove temp directory");
 
-        assert_eq!(scripts_only, PathBuf::from("fakegit"), ".bat/.cmd must not be resolved");
+        assert_eq!(scripts_only, PathBuf::new(), ".bat/.cmd must not be resolved");
         assert_eq!(resolved, expected);
     }
 
@@ -795,6 +1015,37 @@ mod tests {
         let args = vec![String::from("a&b"), String::from("x|y"), String::from(">out"), String::from("%VAR%")];
         let spec = ProcessSpec::new("tool", &cwd, Duration::from_secs(1)).args(args.clone());
         assert_eq!(spec.args, args);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn safe_windows_path_entries_drop_cwd_relative_unc_and_device_paths() {
+        let cwd = Path::new("C:\\work\\repo");
+        let path = "\"C:\\Git\\bin\\\";C:\\work\\repo;C:bin;relative;\\\\server\\share;\\\\?\\UNC\\server\\share;\\\\.\\device;\\\\?\\C:\\work\\repo;C:\\Tools\\";
+        let entries = safe_windows_path_entries(path, cwd);
+        assert_eq!(entries, vec![PathBuf::from("C:\\Git\\bin"), PathBuf::from("C:\\Tools")]);
+        assert_eq!(sanitize_windows_path(path, cwd), "C:\\Git\\bin;C:\\Tools");
+    }
+
+    #[test]
+    fn strict_environment_filter_has_no_implicit_baseline_or_secrets() {
+        let parent = vec![
+            (String::from("PATH"), String::from("C:\\Git\\bin")),
+            (String::from("HOME"), String::from("C:\\home")),
+            (String::from("PATHEXT"), String::from(".EXE")),
+            (String::from("API_TOKEN"), String::from("secret")),
+        ];
+        let allowed = vec![String::from("PATH"), String::from("HOME")];
+        let filtered = filter_env_strict(
+            &parent,
+            &allowed,
+            &[(String::from("PATH"), String::from("C:\\Safe\\bin"))],
+        )
+        .expect("strict filter");
+        assert_eq!(filtered.len(), 2);
+        assert!(filtered.iter().any(|(key, value)| key == "PATH" && value == "C:\\Safe\\bin"));
+        assert!(filtered.iter().any(|(key, _)| key == "HOME"));
+        assert!(!filtered.iter().any(|(key, _)| key == "PATHEXT" || key == "API_TOKEN"));
     }
 
     #[cfg(target_os = "windows")]

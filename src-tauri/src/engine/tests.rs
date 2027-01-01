@@ -2113,19 +2113,24 @@
 
     #[test]
     fn a_reap_never_touches_a_process_outside_our_tree() {
-        // The safety property that protects the engine hosting this very session: only a process
-        // whose image lives inside our own release tree is a target. A folder that holds no
-        // executables must end nothing at all.
-        let dir = std::env::temp_dir().join("unstrata-v2-reap-empty-tree");
-        std::fs::create_dir_all(&dir).expect("reap probe folder");
-        let ended = reap_owned_strays(&dir, &dir);
-        // Every line this returns either names a process inside our own tree or says plainly that
-        // nothing was ended - including a census the kernel refused, which must never be read as an
-        // empty census.
+        // Pure identity evidence only: no process census, spawn, scan, or termination is needed to
+        // prove that an image outside the release root is not owned.
+        let (dir, mut record, mut facts) = orphan_fixture("outside-tree");
+        let outside = std::env::temp_dir().join(format!("unstrata-outside-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).expect("outside fixture folder");
+        let outside_exe = outside.join("llama-server.exe");
+        std::fs::write(&outside_exe, b"not a process").expect("outside fixture image");
+        record["exe"] = serde_json::json!(outside_exe.to_string_lossy().to_string());
+        facts.image = Some(outside_exe.to_string_lossy().to_string());
+        let root = dir.canonicalize().expect("canonical fixture root");
+        let ancestors = std::collections::HashSet::new();
         assert!(
-            ended.iter().all(|line| line.contains("nothing was ended")),
-            "nothing outside our tree is ever ended: {ended:?}"
+            !verified_orphan_ownership(&record, 27001, &root, 4242, 1, &ancestors, facts),
+            "an image outside our tree is never owned"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]
@@ -2507,7 +2512,7 @@
         let view = launch_apply(
             dir.as_path(),
             data.as_path(),
-            &serde_json::json!({ "customArgs": [{ "flag": "--greedy", "value": true }, { "flag": "--cache-type-k", "value": "q4_0" }] }),
+            &serde_json::json!({ "customArgs": [{ "flag": "--greedy", "value": true }, { "flag": "--pooling", "value": "mean" }] }),
         )
         .expect("the custom values apply");
         assert!(view["args"].as_array().unwrap().iter().any(|f| f.as_str() == Some("--greedy")));
@@ -2518,11 +2523,11 @@
             .iter()
             .map(|c| c["flag"].as_str().unwrap_or(""))
             .collect();
-        assert_eq!(flags, ["--greedy", "--cache-type-k"], "the config order is shown as-is");
+        assert_eq!(flags, ["--greedy", "--pooling"], "the config order is shown as-is");
         assert_eq!(view["customArgs"][0]["value"].as_str(), Some(""), "a bare flag carries no value");
         assert_eq!(
             view["customArgs"][1]["value"].as_str(),
-            Some("q4_0"),
+            Some("mean"),
             "the value that follows a flag is read back with it"
         );
 
@@ -3609,18 +3614,18 @@ usage: llama-server [options]
             assert!(wddm_budget <= vram_mib + 256, "the WDDM budget {wddm_budget} MiB stays inside the {vram_mib} MiB card");
             assert!(wddm_current <= wddm_budget + 256, "current usage {wddm_current} stays inside the budget {wddm_budget}");
         }
-        // GetLogicalProcessorInformationEx: real geometry, and the engine mask keeps bit 0 free.
+        // GetLogicalProcessorInformationEx: real geometry. A mask is produced only when the
+        // topology is safe for the legacy single-mask API; otherwise affinity stays unchanged.
         let (cores, threads, known) = crate::hardware::cpu_geometry();
         assert!(cores >= 1, "the topology API names at least one physical core");
         assert!(threads >= cores, "logical threads never fall below physical cores");
         let (_engine_threads, mask) = crate::engine::moe_plan::engine_threading(cores as usize);
-        if cores >= 6 {
-            assert_ne!(mask, 0, "a six-core-or-bigger PC earns a worker mask");
-            assert_eq!(mask & 1, 0, "bit 0 is free: core 0 stays the person's own");
+        if known && cores >= 6 && crate::hardware::cpu_affinity_topology().is_some() {
+            assert_ne!(mask, 0, "a safe six-core-or-bigger topology earns a worker mask");
+            assert_eq!(mask & 1, 0, "the first logical core stays free");
         } else {
-            assert_eq!(mask, 0, "a smaller PC is left unbound rather than crowded");
+            assert_eq!(mask, 0, "unknown or group-aware topology is left unbound");
         }
-        let _ = known;
     }
 
     /// Stage 2C-3 rework of the default-routing test: with the retired stack gone, llama-server is
@@ -4754,6 +4759,38 @@ usage: llama-server [options]
     }
 
     #[test]
+    fn raw_planner_owned_flags_cannot_override_the_plan() {
+        let mut args = vec![
+            String::from("--flash-attn"),
+            String::from("off"),
+            String::from("-ctv"),
+            String::from("f16"),
+            String::from("-ot"),
+            String::from("planner-pattern"),
+        ];
+        let mut notes = Vec::new();
+        let cfg_args = vec![
+            serde_json::json!("--cache-type-v"),
+            serde_json::json!("q4_0"),
+            serde_json::json!("--override-tensor"),
+            serde_json::json!("custom-pattern"),
+            serde_json::json!("-ngl"),
+            serde_json::json!("0"),
+        ];
+        append_custom_args(&mut args, &mut notes, OVERRIDE_FIXTURE, &cfg_args);
+        assert_eq!(args.join(" "), "--flash-attn off -ctv f16 -ot planner-pattern");
+        for names in [
+            &["-ctv", "--cache-type-v"][..],
+            &["-ot", "--override-tensor"][..],
+        ] {
+            let count = args.iter().filter(|arg| names.contains(&arg.as_str())).count();
+            assert_eq!(count, 1, "one effective value per planner-owned flag: {names:?}");
+        }
+        assert!(!args.iter().any(|arg| arg == "q4_0" || arg == "custom-pattern"));
+        assert!(notes.iter().any(|note| note.contains("planner-owned launch vocabulary")));
+    }
+
+    #[test]
     fn the_safe_short_flags_ride_cleanly_instead_of_being_dropped() {
         // The documented short flags are the Manual-flags door's own vocabulary now: `-fit off` and
         // `-lm mlock` ride through the canonical long spelling, and a value the page's shape or the
@@ -5230,9 +5267,10 @@ usage: llama-server [options]
             assert!(custom_flag_forbidden(flag), "{flag} must be denied");
             assert!(!custom_flag_ok(flag), "{flag} must fail validation");
         }
-        for flag in ["-ngl", "-c", "-t", "-fa"] {
+        for flag in ["-c", "-t", "-fa"] {
             assert!(!custom_flag_forbidden(flag), "benign short flag {flag} is not in the new denylist");
         }
+        assert!(custom_flag_forbidden("-ngl"), "the planner-owned GPU-layer flag is refused");
         assert!(custom_flag_ok("-fa"));
         assert!(custom_flag_ok("-t"));
         assert!(custom_flag_ok("--pooling"));
@@ -5295,4 +5333,48 @@ usage: llama-server [options]
         assert_eq!(gguf::tensor_byte_size(999, &[8]), None, "an unknown type has no size");
         // A dimension product past u64 is refused, never wrapped.
         assert_eq!(gguf::tensor_byte_size(0, &[u64::MAX, 2]), None, "an overflowing product is refused");
+    }
+
+    #[test]
+    fn orphan_reaping_rejects_a_reused_pid_identity() {
+        let root = std::env::temp_dir().join(format!("unstrata-orphan-identity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("orphan test root");
+        let exe = root.join("llama-server.exe");
+        let other = root.join("other-server.exe");
+        std::fs::write(&exe, b"test").expect("recorded executable");
+        std::fs::write(&other, b"test").expect("reused executable");
+        let record = serde_json::json!({
+            "pid": 123,
+            "raisedBy": "unstrata.exe",
+            "launcher": "llama-server",
+            "port": 31000,
+            "model": "model.gguf",
+            "weights": true,
+            "startedAtMs": 1000,
+            "exe": exe.to_string_lossy(),
+        });
+        let root = root.canonicalize().expect("canonical test root");
+        let ancestors = std::collections::HashSet::new();
+        let check = |created: u64, image: &std::path::Path, active: bool| {
+            verified_orphan_ownership(
+                &record,
+                31000,
+                &root,
+                123,
+                999,
+                &ancestors,
+                OrphanProcessFacts {
+                    active,
+                    created: Some(created),
+                    image: Some(image.to_string_lossy().to_string()),
+                    job_member: None,
+                },
+            )
+        };
+        assert!(check(1000, &exe, true), "the same process object identity is accepted");
+        assert!(!check(9000, &exe, true), "a reused PID with a new creation time is rejected");
+        assert!(!check(1000, &other, true), "a different image on the same PID is rejected");
+        assert!(!check(1000, &exe, false), "an exited process is never terminated");
+        let _ = std::fs::remove_dir_all(&root);
     }

@@ -452,13 +452,13 @@ pub fn record_death_in_log(log_path: &Path, note: &str) {
 /// entry must not decide whether this machine's own engine is up. `Some((code, words, reason))` when the
 /// wrapper answers and its engine child is gone (HTTP 503 saying `engine died`, or naming an exit
 /// number), `None` when the port is silent, when the engine is healthy, or when the 503 is warm-up.
-pub async fn health_death() -> Option<(u32, String, String)> {
+pub async fn health_death_on_port(port: u16) -> Option<(u32, String, String)> {
     // A request timeout is not a death: send/JSON errors return None, and only an explicit
     // 503 death body below can classify a crash. Keep this guard independent of UI/metrics polls.
     let _probe_guard = crate::api::try_health_death_probe_guard()?;
     let response = with_local_engine_auth(
         crate::api::loopback_probe_client()
-            .get(engine_health_url(engine_port()))
+            .get(engine_health_url(port))
             .timeout(Duration::from_millis(1500)),
     )
     .send()
@@ -470,6 +470,10 @@ pub async fn health_death() -> Option<(u32, String, String)> {
     let raw = crate::net_guards::bounded_io::read_response_capped(response, 1024 * 1024).await.ok()?;
     let body: Value = serde_json::from_slice(&raw).ok()?;
     death_from_health_body(&body)
+}
+
+pub async fn health_death() -> Option<(u32, String, String)> {
+    health_death_on_port(engine_port()).await
 }
 
 fn engine_health_url(port: u16) -> String {
@@ -549,6 +553,7 @@ fn launch_stopped(generation: u64, token: &std::sync::Arc<std::sync::atomic::Ato
 
 pub async fn watch_ready_reason(
     pid: u32,
+    port: u16,
     log_path: &Path,
     model_gib: f64,
     launch_generation: u64,
@@ -566,7 +571,7 @@ pub async fn watch_ready_reason(
         if !process_alive(pid) {
             return ("Failed", record_crash(pid, log_path));
         }
-        if port_open_async(engine_port()).await {
+        if port_open_async(port).await {
             // Re-check after the await: Stop may have landed while the socket probe was in flight.
             if launch_stopped(launch_generation, &intentional_stop) {
                 return ("Stopped", String::new());
@@ -574,7 +579,7 @@ pub async fn watch_ready_reason(
             if !process_alive(pid) {
                 return ("Failed", record_crash(pid, log_path));
             }
-            if super::port_owned_by_pid(pid) {
+            if super::port_owned_by_pid(pid, port) {
                 return ("Running", String::new());
             }
             return (
@@ -584,7 +589,11 @@ pub async fn watch_ready_reason(
         }
         // The wrapper is up but its engine child may already be dead and answering 503: record the
         // child's death before the wrapper is stopped, so the reason survives the wrapper going away.
-        if let Some((_code, words, reason)) = health_death().await {
+        let health_death = health_death_on_port(port).await;
+        if launch_stopped(launch_generation, &intentional_stop) {
+            return ("Stopped", String::new());
+        }
+        if let Some((_code, words, reason)) = health_death {
             let text = std::fs::read_to_string(log_path).unwrap_or_default();
             let tail = log_tail(&text, 8);
             let mut note = format!("the engine child died while its wrapper still answers 8080: {words}\n{reason}");
@@ -595,14 +604,21 @@ pub async fn watch_ready_reason(
             return ("Failed", note);
         }
         tokio::time::sleep(POLL).await;
+        if launch_stopped(launch_generation, &intentional_stop) {
+            return ("Stopped", String::new());
+        }
     }
+    if launch_stopped(launch_generation, &intentional_stop) {
+        return ("Stopped", String::new());
+    }
+    let port_open = port_open_async(port).await;
     if launch_stopped(launch_generation, &intentional_stop) {
         return ("Stopped", String::new());
     }
     if !process_alive(pid) {
         return ("Failed", record_crash(pid, log_path));
     }
-    if port_open_async(engine_port()).await && !super::port_owned_by_pid(pid) {
+    if port_open && !super::port_owned_by_pid(pid, port) {
         return (
             "Failed",
             format!("unowned-port: the engine port is occupied by another process; tracked pid {pid} is not the listener"),
@@ -736,6 +752,7 @@ mod tests {
         let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let (phase, _) = super::watch_ready_reason(
             u32::MAX,
+            0,
             &log_path,
             0.0,
             generation,
@@ -748,6 +765,7 @@ mod tests {
         let old_token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (phase, _) = super::watch_ready_reason(
             u32::MAX,
+            0,
             &log_path,
             0.0,
             generation,
@@ -760,6 +778,7 @@ mod tests {
         let crash_token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (phase, _) = super::watch_ready_reason(
             u32::MAX,
+            0,
             &log_path,
             0.0,
             current,
@@ -767,6 +786,32 @@ mod tests {
         )
         .await;
         assert_eq!(phase, "Failed", "a genuine dead child is still a crash");
+        let _ = std::fs::remove_file(&log_path);
+    }
+
+    #[tokio::test]
+    async fn watcher_uses_the_pinned_port_after_global_port_changes() {
+        let _port_slot = crate::engine::PortSlotGuard::acquire();
+        let pinned = std::net::TcpListener::bind("127.0.0.1:0").expect("pinned listener");
+        let pinned_port = pinned.local_addr().expect("pinned address").port();
+        let unused = std::net::TcpListener::bind("127.0.0.1:0").expect("unused listener");
+        let unused_port = unused.local_addr().expect("unused address").port();
+        drop(unused);
+        crate::engine::set_engine_port_for_tests(unused_port);
+        let generation = crate::engine::next_launch_generation();
+        let token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let log_path = std::env::temp_dir().join(format!("unstrata-pinned-watch-{}.log", std::process::id()));
+        let (phase, reason) = super::watch_ready_reason(
+            std::process::id(),
+            pinned_port,
+            &log_path,
+            0.0,
+            generation,
+            token,
+        )
+        .await;
+        assert_eq!(phase, "Running", "the old watcher must probe its pinned port: {reason}");
+        drop(pinned);
         let _ = std::fs::remove_file(&log_path);
     }
 }

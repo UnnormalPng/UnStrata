@@ -32,6 +32,51 @@ fn is_font_file(path: &std::path::Path) -> bool {
     matches!(path.extension().and_then(|e| e.to_str()), Some("ttf") | Some("woff2"))
 }
 
+fn restore_moved(moved: &[(std::path::PathBuf, std::path::PathBuf)]) -> bool {
+    let mut all_restored = true;
+    for (orig, temp) in moved.iter().rev() {
+        if temp.exists() && std::fs::rename(temp, orig).is_err() {
+            all_restored = false;
+        }
+    }
+    all_restored
+}
+
+fn manifest_lines(
+    stash: &std::path::Path,
+    moved: &[(std::path::PathBuf, std::path::PathBuf)],
+) -> Option<String> {
+    let mut lines = String::new();
+    for (orig, dest) in moved {
+        let orig = orig.to_str()?;
+        let relative = dest.strip_prefix(stash).ok()?.to_str()?;
+        if orig.chars().any(|c| matches!(c, '\t' | '\r' | '\n'))
+            || relative.chars().any(|c| matches!(c, '\t' | '\r' | '\n'))
+        {
+            return None;
+        }
+        lines.push_str(orig);
+        lines.push('\t');
+        lines.push_str(&relative.replace('\\', "/"));
+        lines.push('\n');
+    }
+    Some(lines)
+}
+
+fn fail_and_restore(
+    stash: &std::path::Path,
+    moved: &[(std::path::PathBuf, std::path::PathBuf)],
+    message: String,
+) -> ! {
+    if restore_moved(moved) {
+        let _ = std::fs::remove_dir_all(stash);
+    } else if let Some(lines) = manifest_lines(stash, moved) {
+        // Keep a recovery manifest whenever a transient lock prevented a full restore.
+        let _ = std::fs::write(stash.join(MANIFEST), lines);
+    }
+    panic!("{message}");
+}
+
 impl FontStash {
     /// Move every `.ttf` / `.woff2` file out of `fonts_dir` and `assets_dir` into a temp directory.
     /// Returns `None` when neither directory exists (nothing to stash). The original locations are recorded
@@ -40,44 +85,57 @@ impl FontStash {
         Self::recover_leftovers();
 
         let stash = std::env::temp_dir().join(format!("{}{}", STASH_PREFIX, std::process::id()));
-        if std::fs::create_dir_all(&stash).is_err() {
-            return None;
+        if stash.exists() {
+            panic!("font stash still exists after recovery; refusing to reuse it");
+        }
+        if let Err(error) = std::fs::create_dir_all(&stash) {
+            panic!("could not create font stash: {error}");
+        }
+        // Namespaces prevent equal font names in fonts/ and assets/ from colliding.
+        for namespace in ["fonts", "assets"] {
+            if let Err(error) = std::fs::create_dir_all(stash.join(namespace)) {
+                let _ = std::fs::remove_dir_all(&stash);
+                panic!("could not create font stash namespace: {error}");
+            }
         }
 
         let mut moved = Vec::new();
-        for dir in [fonts_dir, assets_dir] {
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                continue;
+        for (dir, namespace) in [(fonts_dir, "fonts"), (assets_dir, "assets")] {
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => fail_and_restore(&stash, &moved, format!("could not read font directory: {error}")),
             };
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => fail_and_restore(&stash, &moved, format!("could not inspect font directory: {error}")),
+                };
                 let path = entry.path();
                 if !is_font_file(&path) {
                     continue;
                 }
-                let Some(name) = path.file_name() else {
-                    continue;
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    fail_and_restore(&stash, &moved, String::from("font filename is not valid UTF-8"));
                 };
-                let dest = stash.join(name);
-                if std::fs::rename(&path, &dest).is_ok() {
-                    moved.push((path, dest));
+                let dest = stash.join(namespace).join(name);
+                if let Err(error) = std::fs::rename(&path, &dest) {
+                    fail_and_restore(&stash, &moved, format!("could not stash font file: {error}"));
                 }
+                moved.push((path, dest));
             }
         }
 
-        // Record where each file came from so a later build can recover it if this one aborts.
-        let manifest = stash.join(MANIFEST);
-        let mut lines = String::new();
-        for (orig, dest) in &moved {
-            lines.push_str(&format!(
-                "{}\t{}\n",
-                orig.display(),
-                dest.file_name().unwrap().to_string_lossy()
-            ));
-        }
-        if !moved.is_empty() && std::fs::write(&manifest, lines).is_err() {
-            // Without a manifest the files would be orphaned on an abort; fail the build rather than ship
-            // the frontend without its fonts.
+        if moved.is_empty() {
+            let _ = std::fs::remove_dir_all(&stash);
             return None;
+        }
+        // Record namespace-qualified relative paths so recovery works for both new and legacy manifests.
+        let Some(lines) = manifest_lines(&stash, &moved) else {
+            fail_and_restore(&stash, &moved, String::from("font stash manifest path is not representable"));
+        };
+        if let Err(error) = std::fs::write(stash.join(MANIFEST), lines) {
+            fail_and_restore(&stash, &moved, format!("could not write font stash manifest: {error}"));
         }
 
         Some(FontStash { stash, moved })
@@ -108,27 +166,54 @@ impl FontStash {
             let Ok(text) = std::fs::read_to_string(&manifest) else {
                 continue;
             };
+            let mut all_restored = true;
             for line in text.lines() {
                 let Some((orig, name)) = line.split_once('\t') else {
+                    all_restored = false;
                     continue;
                 };
+                let relative = std::path::PathBuf::from(name);
+                if relative.as_os_str().is_empty()
+                    || relative.is_absolute()
+                    || relative.components().any(|component| {
+                        !matches!(component, std::path::Component::Normal(_))
+                    })
+                {
+                    all_restored = false;
+                    continue;
+                }
                 let orig = std::path::PathBuf::from(orig);
-                let dest = dir.join(name);
-                if !orig.exists() && dest.exists() {
-                    let _ = std::fs::rename(&dest, &orig);
+                let dest = dir.join(relative);
+                if dest.exists() {
+                    if orig.exists() {
+                        all_restored = false;
+                        continue;
+                    }
+                    if let Some(parent) = orig.parent() {
+                        if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
+                            all_restored = false;
+                            continue;
+                        }
+                    }
+                    if std::fs::rename(&dest, &orig).is_err() {
+                        all_restored = false;
+                    }
                 }
             }
-            let _ = std::fs::remove_dir_all(&dir);
+            // A locked or missing font must remain in the stash for a later recovery attempt.
+            if all_restored {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
     }
 }
 
 impl Drop for FontStash {
     fn drop(&mut self) {
-        for (orig, temp) in self.moved.iter().rev() {
-            let _ = std::fs::rename(temp, orig);
+        if restore_moved(&self.moved) {
+            let _ = std::fs::remove_dir_all(&self.stash);
         }
-        let _ = std::fs::remove_dir_all(&self.stash);
+        // Otherwise leave the manifest and stashed fonts for recover_leftovers on the next build.
     }
 }
 
@@ -178,6 +263,18 @@ fn main() {
             ),
         );
     tauri_build::try_build(attributes).expect("failed to run tauri-build");
+    // Link the compiled Win32 manifest/resource library into debug lib test executables as well;
+    // tauri-build emits `rustc-link-arg-bins` only, which left lib test runners on comctl32 v5.82 (0xc0000139).
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("PROFILE").as_deref() == Ok("debug")
+    {
+        if let Ok(out_dir) = std::env::var("OUT_DIR") {
+            let res_lib = std::path::PathBuf::from(out_dir).join("resource.lib");
+            if res_lib.is_file() {
+                println!("cargo:rustc-link-arg={}", res_lib.display());
+            }
+        }
+    }
     // `stash` drops here, restoring the fonts to `Release/ui/fonts/` and `Release/ui/assets/` before the
     // binary is linked.
     drop(stash);

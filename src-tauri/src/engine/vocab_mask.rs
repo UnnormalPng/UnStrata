@@ -147,10 +147,9 @@ impl ReplyMode {
 pub fn mode_of(obj: &Map<String, Value>) -> ReplyMode {
     for key in ["reply_language", "reply_lang", "replyLanguage"] {
         if let Some(word) = obj.get(key).and_then(|v| v.as_str()) {
-            let parsed = ReplyMode::parse(word);
-            if parsed != ReplyMode::Off {
-                return parsed;
-            }
+            // An explicit value, including "off", is authoritative. Legacy booleans are consulted
+            // only when no explicit word was supplied.
+            return ReplyMode::parse(word);
         }
     }
     if obj.get("strict_english").and_then(|v| v.as_bool()) == Some(true) {
@@ -1213,6 +1212,25 @@ mod tests {
         assert_eq!(ReplyMode::parse("  STRICT "), ReplyMode::StrictEnglish);
         assert_eq!(ReplyMode::BlockCjk.as_str(), "block_cjk");
         assert!(ReplyMode::StrictEnglish.is_masking() && !ReplyMode::Off.is_masking());
+    }
+
+    #[test]
+    fn explicit_reply_language_off_overrides_legacy_booleans() {
+        let value: Value = serde_json::from_str(
+            r#"{"reply_language":"off","strict_english":true,"block_cjk":true}"#,
+        )
+        .expect("explicit off envelope");
+        assert_eq!(mode_of(value.as_object().expect("object")), ReplyMode::Off);
+        let null: Value = serde_json::from_str(
+            r#"{"reply_language":null,"strict_english":true,"block_cjk":true}"#,
+        )
+        .expect("null legacy envelope");
+        assert_eq!(mode_of(null.as_object().expect("object")), ReplyMode::BlockCjk);
+        let absent: Value = serde_json::from_str(
+            r#"{"strict_english":true,"block_cjk":true}"#,
+        )
+        .expect("absent legacy envelope");
+        assert_eq!(mode_of(absent.as_object().expect("object")), ReplyMode::BlockCjk);
     }
 
     #[test]

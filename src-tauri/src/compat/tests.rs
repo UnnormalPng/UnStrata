@@ -194,7 +194,7 @@
             "the crop a model receives is described with its padding"
         );
 
-        assert_eq!(list.len(), 27, "twenty-seven built-in tools are listed after the retired read_document duplicate was removed");
+        assert_eq!(list.len(), 32, "thirty-two built-in tools are listed after the retired read_document duplicate was removed");
         assert!(find("read_document").is_none(), "the retired duplicate is not in the default catalog");
         assert!(find("doc_extract").is_some(), "the live document extractor remains registered");
         // Package 2: the two new doors are registered beside the write doors they belong to.
@@ -268,7 +268,7 @@
         assert!(gpu["vram_used_bytes"].as_u64().unwrap_or(0) <= vram_total, "usage cannot exceed the card");
         if vram_total > 0 {
             assert!(
-                vram_total >= 256 * 1024 * 1024 && vram_total <= 64 * 1024 * 1024 * 1024,
+                vram_total >= 256 * 1024 * 1024 && vram_total <= 1024 * 1024 * 1024 * 1024,
                 "a plausible card: {vram_total} bytes"
             );
         }
@@ -295,7 +295,7 @@
                 println!("telemetry::gpu: {name} | {total_bytes} bytes | {used_bytes} in use");
                 assert!(!name.trim().is_empty(), "a card DXGI names has a name");
                 assert!(
-                    total_bytes >= 256 * 1024 * 1024 && total_bytes <= 64 * 1024 * 1024 * 1024,
+                    total_bytes >= 256 * 1024 * 1024 && total_bytes <= 1024 * 1024 * 1024 * 1024,
                     "the VRAM DXGI reports is plausible: {total_bytes}"
                 );
                 assert!(used_bytes <= total_bytes, "usage cannot exceed the card");
@@ -2650,5 +2650,152 @@ fn a_theme_choice_and_its_removal_are_answered_through_the_router_with_its_own_p
         assert_eq!(effective_max_context_for_model(&state, Some("b.gguf")), 16384);
         assert_eq!(effective_max_context_for_model(&state, Some("other.gguf")), 32768);
         clear_reported_ctx();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch2b_sidecar_paths_are_shape_checked_and_confined() {
+        let _port = engine::PortSlotGuard::acquire();
+        let dir = std::env::temp_dir().join(format!("unstrata-batch2b-sidecar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let exe = dir.join("release");
+        let data = exe.join("data");
+        let picker = dir.join("picker");
+        std::fs::create_dir_all(&data).expect("data folder");
+        std::fs::create_dir_all(&picker).expect("picker folder");
+        let real = picker.join("real.gguf");
+        std::fs::write(&real, "weights").expect("picker weights");
+        let state = crate::AppState::new(exe.clone(), data.clone());
+        let running = engine::running_for_test(&data);
+        let active_config = running.config_path.clone();
+        *state.engine_running.lock().expect("running lock") = Some(running);
+        let sidecar_dir = data.join("sidecar");
+        std::fs::create_dir_all(&sidecar_dir).expect("sidecar folder");
+        let sidecar = engine::sidecar_path(&data, engine::engine_port());
+        let write_models = |model: &str| {
+            std::fs::write(&active_config, serde_json::json!({ "model": model }).to_string()).expect("active config");
+            std::fs::write(&sidecar, serde_json::json!({ "model": model }).to_string()).expect("sidecar config");
+        };
+        for unsafe_name in [
+            "../outside.gguf",
+            r"\\server\share\model.gguf",
+            r"\\?\UNC\server\share\model.gguf",
+            r"C:\models\model.gguf:ads",
+            "C:\\models\\bad\n.gguf",
+        ] {
+            write_models(unsafe_name);
+            assert!(active_model_path(&state).is_none(), "unsafe active path: {unsafe_name}");
+            assert!(loaded_model(&exe, &data).is_none(), "unsafe loaded path: {unsafe_name}");
+        }
+        let real_name = real.display().to_string();
+        write_models(&real_name);
+        assert_eq!(active_model_path(&state).as_deref(), Some(real_name.as_str()));
+        assert_eq!(loaded_model(&exe, &data).as_deref(), Some(real_name.as_str()));
+        let relative_dir = exe.join("models");
+        std::fs::create_dir_all(&relative_dir).expect("relative models folder");
+        std::fs::write(relative_dir.join("relative.gguf"), "weights").expect("relative weights");
+        write_models("models/relative.gguf");
+        assert_eq!(active_model_path(&state).as_deref(), Some("models/relative.gguf"));
+        let resolved = confined_model_path(&exe, &data, "models/relative.gguf")
+            .expect("confined relative model");
+        assert!(resolved.is_absolute(), "confined resolution is absolute");
+        let loaded = loaded_model(&exe, &data).expect("resolved loaded model");
+        assert_eq!(loaded, strip_verbatim_prefix(&resolved.display().to_string()));
+        write_models("mock");
+        assert_eq!(active_model_path(&state).as_deref(), Some("mock"));
+        assert_eq!(loaded_model(&exe, &data).as_deref(), Some("mock"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch2b_catalog_confines_shards_and_keeps_valid_rows() {
+        let dir = std::env::temp_dir().join(format!("unstrata-batch2b-catalog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let models = dir.join("models");
+        let data = dir.join("data");
+        std::fs::create_dir_all(&models).expect("models folder");
+        std::fs::create_dir_all(&data).expect("data folder");
+        let first = models.join("Pack-Test-Q4_K_XL-00001-of-00002.gguf");
+        let second = models.join("Pack-Test-Q4_K_XL-00002-of-00002.gguf");
+        let solo = models.join("Solo-Pack-Q8_0.gguf");
+        std::fs::write(&first, vec![b'a'; 100]).expect("first shard");
+        std::fs::write(&second, vec![b'b'; 50]).expect("second shard");
+        std::fs::write(&solo, vec![b'c'; 10]).expect("single file");
+        let found = scan_models(&dir, &data);
+        let pack = found.iter().find(|model| model.name.contains("Pack-Test")).expect("confined pack row");
+        assert_eq!(pack.bytes, 150);
+        assert!(found.iter().any(|model| model.name.contains("Solo-Pack")));
+        let roots = engine::confined_model_roots(&dir, &data, &models_roots(&dir, &data));
+        let second_name = second.file_name().and_then(|name| name.to_str()).unwrap_or("").to_string();
+        let filtered = super::catalog::scan_models_with_validator(&dir, &data, |candidate| {
+            if candidate.file_name().and_then(|name| name.to_str()) == Some(second_name.as_str()) {
+                None
+            } else {
+                engine::confined_model_candidate(&roots, &data, candidate)
+            }
+        });
+        assert!(!filtered.iter().any(|model| model.name.contains("Pack-Test")), "escaping group is omitted");
+        assert!(filtered.iter().any(|model| model.name.contains("Solo-Pack")), "valid model remains listed");
+        let state = crate::AppState::new(dir.clone(), data.clone());
+        let payload = library(&state);
+        let variants = payload["variants"].as_array().cloned().unwrap_or_default();
+        assert!(variants.iter().any(|row| row["name"].as_str().unwrap_or("").contains("Pack-Test")));
+        assert!(variants.iter().any(|row| row["name"].as_str().unwrap_or("").contains("Solo-Pack")));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch2b_atomic_writers_use_unique_create_new_temps_and_clean_failures() {
+        let dir = std::env::temp_dir().join(format!("unstrata-batch2b-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("atomic folder");
+        let (first, first_file) = super::session_keep::create_unique_temp_file(&dir, "unique.json")
+            .expect("first unique temp");
+        let (second, second_file) = super::session_keep::create_unique_temp_file(&dir, "unique.json")
+            .expect("second unique temp");
+        assert_ne!(first, second, "create_new temps are distinct");
+        assert!(first.is_file() && second.is_file());
+        drop(first_file);
+        drop(second_file);
+        std::fs::remove_file(&first).expect("first temp cleanup");
+        std::fs::remove_file(&second).expect("second temp cleanup");
+        let target = dir.join("state.json");
+        atomic_write_file(&target, "one").expect("first atomic write");
+        atomic_write_file(&target, "two").expect("second atomic write");
+        assert_eq!(std::fs::read_to_string(&target).expect("atomic content"), "two");
+        let session = dir.join("chat.jsonl");
+        super::session_keep::durable_write(&session, "row\n").expect("durable write");
+        assert_eq!(std::fs::read_to_string(&session).expect("session content"), "row\n");
+        let blocked = dir.join("blocked");
+        std::fs::create_dir_all(&blocked).expect("blocked target folder");
+        std::fs::write(blocked.join("inside.txt"), "not empty").expect("blocked content");
+        assert!(atomic_write_file(&blocked, "x").is_err());
+        let session_blocked = dir.join("session-blocked");
+        std::fs::create_dir_all(&session_blocked).expect("blocked session folder");
+        std::fs::write(session_blocked.join("inside.txt"), "not empty").expect("blocked session content");
+        assert!(super::session_keep::durable_write(&session_blocked, "x").is_err());
+        let leftovers: Vec<String> = std::fs::read_dir(&dir).expect("atomic folder read")
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name().to_string_lossy().to_string()))
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "failed writers leave no temp files: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch2b_reparse_decision_is_fail_closed_without_privilege() {
+        assert!(reparse_decision(true, false));
+        assert!(reparse_decision(false, true));
+        assert!(reparse_decision(true, true));
+        assert!(!reparse_decision(false, false));
+        let dir = std::env::temp_dir().join(format!("unstrata-batch2b-reparse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("reparse test folder");
+        let target = dir.join("target.json");
+        atomic_write_file(&target, "{}").expect("regular target write");
+        let meta = std::fs::symlink_metadata(&target).expect("regular target metadata");
+        assert!(!reparse_decision(meta.file_type().is_symlink(), crate::win::is_reparse_point(&target)));
         let _ = std::fs::remove_dir_all(&dir);
     }

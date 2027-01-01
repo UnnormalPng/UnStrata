@@ -687,8 +687,11 @@ mod gguf_checked_math_tests {
 /// `None`, because pricing half a model and calling it whole is exactly the mistake this scan exists
 /// to fix.
 pub fn scan_model(path: &Path) -> Option<ModelScan> {
+    scan_model_parts(path, &shard_group(path))
+}
+
+fn scan_model_parts(path: &Path, parts: &[PathBuf]) -> Option<ModelScan> {
     use std::io::Read;
-    let parts = shard_group(path);
     let mut scan = ModelScan::default();
     scan.shards_declared = path
         .file_name()
@@ -699,7 +702,7 @@ pub fn scan_model(path: &Path) -> Option<ModelScan> {
     // embedding table are held in full precision and would drown out the quantisation the weights
     // actually use. The dominant entry is the model's quant, which the channel router reads.
     let mut quant_counts: HashMap<u32, u64> = HashMap::new();
-    for part in &parts {
+    for part in parts {
         let mut file = std::fs::File::open(part).ok()?;
         let file_len = file.metadata().ok()?.len();
         scan.total_bytes = scan.total_bytes.checked_add(file_len)?;
@@ -841,6 +844,92 @@ pub fn scan_model(path: &Path) -> Option<ModelScan> {
         scan.quant_type = t;
     }
     Some(scan)
+}
+
+// Confined readers bound the work before they inspect a crafted shard name. The general scanner
+// above deliberately keeps its existing 99,999-part grammar for planners and direct commit callers.
+const MAX_CONFINED_SHARDS: u32 = 1_024;
+
+enum ConfinedShardName {
+    Single,
+    Group { prefix: String, width: usize, total: u32 },
+}
+
+/// Parse the confined grammar strictly. Unlike the general planner grammar, a shard-shaped name
+/// with an invalid index or total is rejected instead of becoming a single-file model.
+fn confined_shard_name(name: &str) -> Option<ConfinedShardName> {
+    let lower = name.to_lowercase();
+    if !lower.ends_with(".gguf") {
+        return Some(ConfinedShardName::Single);
+    }
+    let stem = &name[..name.len() - 5];
+    let Some(of_at) = stem.rfind("-of-") else {
+        return Some(ConfinedShardName::Single);
+    };
+    let index_span = &stem[..of_at];
+    let digits: String = index_span.chars().rev().take_while(|ch| ch.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        // A plain name such as model-of-2024.gguf is not a shard group.
+        return Some(ConfinedShardName::Single);
+    }
+    let total_text = &stem[of_at + 4..];
+    if total_text.is_empty() || !total_text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Some(ConfinedShardName::Single);
+    }
+    let total: u32 = match total_text.parse() {
+        Ok(total) => total,
+        Err(_) => return None,
+    };
+    if total == 0 || total > 99_999 {
+        return None;
+    }
+    let index: u32 = digits.chars().rev().collect::<String>().parse().ok()?;
+    if index == 0 || index > total {
+        return None;
+    }
+    let width = digits.len();
+    let prefix = index_span[..index_span.len() - width].to_string();
+    Some(ConfinedShardName::Group { prefix, width, total })
+}
+
+/// Enumerate and validate a whole shard group without opening any part. The validator receives each
+/// existing candidate only after `symlink_metadata` has succeeded; missing parts are skipped, while
+/// any other inspection error or a failed validation rejects the entire group.
+pub fn shard_group_with_validator<F>(path: &Path, mut validate: F) -> Option<Vec<PathBuf>>
+where
+    F: FnMut(&Path) -> Option<PathBuf>,
+{
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string());
+    let candidates: Vec<PathBuf> = match name.as_deref().and_then(confined_shard_name) {
+        Some(ConfinedShardName::Group { prefix, width, total }) => {
+            if total > MAX_CONFINED_SHARDS {
+                return None;
+            }
+            (1..=total)
+                .map(|part| path.with_file_name(format!("{}{:0width$}-of-{:05}.gguf", prefix, part, total, width = width)))
+                .collect()
+        }
+        Some(ConfinedShardName::Single) => vec![path.to_path_buf()],
+        None => return None,
+    };
+    let mut out = Vec::new();
+    for candidate in candidates {
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => out.push(validate(&candidate)?),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Scan only a group whose every existing part passed the caller's confinement validator.
+pub fn scan_model_with_validator<F>(path: &Path, validate: F) -> Option<ModelScan>
+where
+    F: FnMut(&Path) -> Option<PathBuf>,
+{
+    let parts = shard_group_with_validator(path, validate)?;
+    scan_model_parts(path, &parts)
 }
 
 /// The name a tensor type carries, for the standard llama.cpp quantisations. A type this release does
@@ -1196,10 +1285,42 @@ fn params_from_name(file_name: &str) -> u64 {
 /// Build the routing profile for one weights file. The PrismML custom quantisations (PTQ1_0, PQ2_0) and
 /// the MTP marker are read from the filename first - they are the signals that send a model to the
 /// prism-ml channel - and the GGUF scan supplies the architecture and the standard quant for anything
+fn model_profile_from_stem(stem: &str) -> ModelProfile {
+    let mut quant = String::new();
+    if stem.contains("ptq1_0") {
+        quant = "PTQ1_0".to_string();
+    } else if stem.contains("pq2_0") {
+        quant = "PQ2_0".to_string();
+    }
+    ModelProfile {
+        arch: String::new(),
+        quant,
+        has_mtp: stem.contains("-mtp"),
+        has_ple: false,
+        has_experts: false,
+        family: "Dense".to_string(),
+        thinking_kind: "none".to_string(),
+        thinking_levels: Vec::new(),
+        loop_kind: "none".to_string(),
+        loop_fixed: None,
+        loop_passes_max: 0,
+        total_layers: 0,
+        loop_start: 0,
+        loop_end: 0,
+        parameter_count: 0,
+        size_class: size_class_for(0, stem).to_string(),
+    }
+}
+
+/// Build a profile only from the model filename. This function performs no filesystem access.
+pub fn model_profile_from_filename_only(model: &str) -> Option<ModelProfile> {
+    let stem = Path::new(model).file_name()?.to_string_lossy().to_ascii_lowercase();
+    Some(model_profile_from_stem(&stem))
+}
+
 /// else. A file that fails to parse still routes by its name, so the router never refuses a model it
 /// cannot fully read.
-pub fn model_profile(path: &Path) -> Option<ModelProfile> {
-    let stem = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+fn model_profile_from_scan(scan: ModelScan, stem: &str) -> ModelProfile {
     let mut quant = String::new();
     if stem.contains("ptq1_0") {
         quant = "PTQ1_0".to_string();
@@ -1207,70 +1328,72 @@ pub fn model_profile(path: &Path) -> Option<ModelProfile> {
         quant = "PQ2_0".to_string();
     }
     let has_mtp = stem.contains("-mtp");
-    let scan = scan_model(path);
-    match scan {
-        Some(scan) => {
-            let loop_model = is_loop_model(
-                &scan.arch,
-                scan.num_loops,
-                scan.loop_count,
-                scan.loop_start,
-                scan.loop_end,
-                &scan.recurrent_kv_cache_mode,
-            );
-            let (thinking_kind, thinking_levels) = thinking_from_template(&scan.chat_template);
-            let (loop_kind, loop_fixed, loop_passes_max) = loop_capabilities(
-                &scan.arch,
-                scan.num_loops,
-                scan.loop_count,
-                scan.loop_start,
-                scan.loop_end,
-                &scan.recurrent_kv_cache_mode,
-            );
-            let family = detect_family(&scan.arch, scan.has_experts, scan.has_ple, loop_model);
-            Some(ModelProfile {
-                arch: scan.arch,
-                quant: if quant.is_empty() {
-                    quant_name_for_type(scan.quant_type).to_string()
-                } else {
-                    quant
-                },
-                has_mtp: has_mtp || scan.has_mtp,
-                has_ple: scan.has_ple,
-                has_experts: scan.has_experts,
-                family,
-                thinking_kind,
-                thinking_levels,
-                loop_kind,
-                loop_fixed,
-                loop_passes_max,
-                total_layers: scan.total_layers,
-                loop_start: scan.loop_start,
-                loop_end: scan.loop_end,
-                parameter_count: scan.parameter_count,
-                size_class: size_class_for(scan.parameter_count, &stem).to_string(),
-            })
+    let loop_model = is_loop_model(
+        &scan.arch,
+        scan.num_loops,
+        scan.loop_count,
+        scan.loop_start,
+        scan.loop_end,
+        &scan.recurrent_kv_cache_mode,
+    );
+    let (thinking_kind, thinking_levels) = thinking_from_template(&scan.chat_template);
+    let (loop_kind, loop_fixed, loop_passes_max) = loop_capabilities(
+        &scan.arch,
+        scan.num_loops,
+        scan.loop_count,
+        scan.loop_start,
+        scan.loop_end,
+        &scan.recurrent_kv_cache_mode,
+    );
+    let family = detect_family(&scan.arch, scan.has_experts, scan.has_ple, loop_model);
+    ModelProfile {
+        arch: scan.arch,
+        quant: if quant.is_empty() {
+            quant_name_for_type(scan.quant_type).to_string()
+        } else {
+            quant
+        },
+        has_mtp: has_mtp || scan.has_mtp,
+        has_ple: scan.has_ple,
+        has_experts: scan.has_experts,
+        family,
+        thinking_kind,
+        thinking_levels,
+        loop_kind,
+        loop_fixed,
+        loop_passes_max,
+        total_layers: scan.total_layers,
+        loop_start: scan.loop_start,
+        loop_end: scan.loop_end,
+        parameter_count: scan.parameter_count,
+        size_class: size_class_for(scan.parameter_count, stem).to_string(),
+    }
+}
+
+/// Build a profile from a scan whose every shard passed the supplied validator.
+pub fn model_profile_with_validator<F>(path: &Path, mut validate: F) -> Option<ModelProfile>
+where
+    F: FnMut(&Path) -> Option<PathBuf>,
+{
+    let stem = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    match scan_model_with_validator(path, &mut validate) {
+        Some(scan) => Some(model_profile_from_scan(scan, &stem)),
+        None => {
+            if shard_group_with_validator(path, &mut validate).is_none() {
+                return None;
+            }
+            Some(model_profile_from_stem(&stem))
         }
-        None => Some(ModelProfile {
-            arch: String::new(),
-            quant,
-            has_mtp,
-            has_ple: false,
-            has_experts: false,
-            family: "Dense".to_string(),
-            thinking_kind: "none".to_string(),
-            thinking_levels: Vec::new(),
-            loop_kind: "none".to_string(),
-            loop_fixed: None,
-            loop_passes_max: 0,
-            total_layers: 0,
-            loop_start: 0,
-            loop_end: 0,
-            // An unreadable header still answers a size class from the file name: a "0.5b" pack
-            // whose GGUF header will not parse is still a tiny model, and Frame 0 should still
-            // strip its agent payload.
-            parameter_count: 0,
-            size_class: size_class_for(0, &stem).to_string(),
-        }),
+    }
+}
+
+/// else. A file that fails to parse still routes by its name, so the router never refuses a model it
+/// cannot fully read.
+#[allow(dead_code)]
+pub fn model_profile(path: &Path) -> Option<ModelProfile> {
+    let stem = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    match scan_model(path) {
+        Some(scan) => Some(model_profile_from_scan(scan, &stem)),
+        None => Some(model_profile_from_stem(&stem)),
     }
 }

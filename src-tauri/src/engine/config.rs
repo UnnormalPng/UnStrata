@@ -39,6 +39,66 @@ pub fn default_launch_config() -> Value {
     })
 }
 
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn preserve_corrupt_config(path: &Path, raw: &[u8], data_dir: &Path) {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".corrupt.{:016x}", fnv1a64(raw)));
+    let backup = PathBuf::from(name);
+    let backup_name = backup
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_else(|| "corrupt-config".into());
+    let _ = crate::compat::with_build_mode_write_gate(data_dir, || {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&backup) {
+            Ok(mut file) => {
+                if let Err(error) = std::io::Write::write_all(&mut file, raw) {
+                    let _ = std::fs::remove_file(&backup);
+                    eprintln!("[unstrata_v2] config {} backup {backup_name} could not be written: {error}", path.display());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => eprintln!("[unstrata_v2] config {} backup {backup_name} could not be created: {error}", path.display()),
+        }
+    });
+}
+
+/// Path-based reader kept separate from environment selection so tests never mutate process env.
+fn read_config_value(path: &Path, data_dir: &Path) -> Option<Value> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!("[unstrata_v2] config {} could not be read: {error}", path.display());
+            return None;
+        }
+    };
+    let text = match std::str::from_utf8(&raw) {
+        Ok(text) => text,
+        Err(error) => {
+            preserve_corrupt_config(path, &raw, data_dir);
+            eprintln!("[unstrata_v2] config {} is not UTF-8: {error}", path.display());
+            return None;
+        }
+    };
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    match serde_json::from_str::<Value>(body) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            preserve_corrupt_config(path, &raw, data_dir);
+            eprintln!("[unstrata_v2] config {} is corrupt JSON: {error}", path.display());
+            None
+        }
+    }
+}
+
 /// The launch config: this release's own `data/engine_config.json`, or [`default_launch_config`] when
 /// that file has not been written yet. A config the operator names through
 /// `UNSTRATA_V2_ENGINE_CONFIG` wins over both, because it is the one file they chose.
@@ -50,16 +110,8 @@ pub fn run_config(exe_dir: &Path, data_dir: &Path) -> Option<(PathBuf, Value)> {
         None => vec![data_dir.join(RUN_CONFIG_FILE)],
     };
     for path in candidates {
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-        // Windows editors write a UTF-8 BOM; serde refuses it at 1:1, so a config that is otherwise
-        // perfect was skipped silently and the engine became unraisable with no explanation.
-        let body = text.strip_prefix('\u{feff}').unwrap_or(text.as_str());
-        let value = match serde_json::from_str::<Value>(body) {
-            Ok(v) => v,
-            Err(_) => continue,
+        let Some(value) = read_config_value(&path, data_dir) else {
+            continue;
         };
         // This release's launch config: an object that carries the argv array, or one that names
         // `engineMode` on its own - the mock switch the guides describe as the one key that decides
@@ -112,6 +164,9 @@ pub fn strip_retired_tuning(cfg: &mut Value) {
 /// release's own config under `data\` is rewritten, and a mock config is never touched. Returns
 /// the log lines worth printing - empty when there was no ghost to purge.
 pub fn purge_ghost_model(exe_dir: &Path, data_dir: &Path) -> Vec<String> {
+    if crate::compat::is_plan_mode_active(data_dir) {
+        return Vec::new();
+    }
     let Some((path, cfg)) = run_config(exe_dir, data_dir) else {
         return Vec::new();
     };
@@ -172,7 +227,10 @@ pub fn purge_ghost_model(exe_dir: &Path, data_dir: &Path) -> Vec<String> {
     if lines.is_empty() {
         return Vec::new();
     }
-    match write_json(data_dir, &path, &new) {
+    let Some(result) = crate::compat::with_build_mode_write_gate(data_dir, || write_json(data_dir, &path, &new)) else {
+        return Vec::new();
+    };
+    match result {
         Ok(()) => lines,
         Err(e) => vec![format!("the run config {} could not be rewritten: {e}", path.display())],
     }
@@ -242,7 +300,7 @@ pub fn migrate_legacy_launch_config(cfg: &Value) -> Value {
     let args = cfg["args"].as_array().cloned().unwrap_or_default();
     // The channel: the default llama.cpp channel. The router's own file carries a
     // manual channel choice; this is the config's own default, never a guess at it.
-    out["channel"] = Value::String(DEFAULT_LAUNCH_CHANNEL.to_string());
+    out["channel"] = Value::String(default_launch_channel().to_string());
     // The weights: the model flag the worker-era config carried (--native, --model,
     // --ple-gguf) or the `model` key, whichever names a file.
     if out["model_path"].is_null() {
@@ -339,4 +397,96 @@ pub fn resolve_launch_path(raw: &str, exe_dir: &Path) -> String {
 /// remainder - are read from this file, and a relative name is only meaningful next to `exe_dir`.
 pub fn resolved_model_path(cfg: &Value, exe_dir: &Path) -> Option<String> {
     model_path(cfg).map(|raw| resolve_launch_path(raw.as_str(), exe_dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn scratch(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "unstrata-config-test-{}-{id}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch config directory");
+        dir
+    }
+
+    fn backups(dir: &Path, config: &Path) -> Vec<PathBuf> {
+        let prefix = format!("{}.corrupt.", config.file_name().unwrap().to_string_lossy());
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+            .expect("scratch directory")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().starts_with(&prefix))
+                    .unwrap_or(false)
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn corrupt_config_bytes_get_deterministic_non_duplicate_backups() {
+        let dir = scratch("corrupt");
+        let path = dir.join(RUN_CONFIG_FILE);
+        let bad_json = b"{ definitely not json";
+        std::fs::write(&path, bad_json).expect("corrupt JSON fixture");
+        assert!(read_config_value(&path, &dir).is_none());
+        assert!(read_config_value(&path, &dir).is_none());
+        let first = backups(&dir, &path);
+        assert_eq!(first.len(), 1, "repeated reads must not duplicate a backup");
+        assert_eq!(std::fs::read(&first[0]).expect("JSON backup"), bad_json);
+
+        let bad_utf8 = [0xFF, 0xFE, 0xFD];
+        std::fs::write(&path, bad_utf8).expect("invalid UTF-8 fixture");
+        assert!(read_config_value(&path, &dir).is_none());
+        let all = backups(&dir, &path);
+        assert_eq!(all.len(), 2, "distinct corrupt bytes need a distinct hash");
+        assert!(all.iter().any(|backup| std::fs::read(backup).expect("UTF-8 backup") == bad_utf8));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn valid_json_and_utf8_bom_load_without_corrupt_backups() {
+        let dir = scratch("valid");
+        let path = dir.join(RUN_CONFIG_FILE);
+        let valid = br#"{"engineMode":"mock"}"#;
+        std::fs::write(&path, valid).expect("valid config fixture");
+        assert_eq!(read_config_value(&path, &dir).expect("valid config")["engineMode"], "mock");
+        assert!(backups(&dir, &path).is_empty());
+
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(valid);
+        std::fs::write(&path, bom).expect("BOM config fixture");
+        assert_eq!(read_config_value(&path, &dir).expect("BOM config")["engineMode"], "mock");
+        assert!(backups(&dir, &path).is_empty());
+
+        std::fs::write(&path, br#"{"other":true}"#).expect("non-launch JSON fixture");
+        assert!(read_config_value(&path, &dir).is_some(), "valid JSON is not corrupt merely because launch keys are absent");
+        assert!(backups(&dir, &path).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_mode_suppresses_corrupt_backups_and_ghost_purge_writes() {
+        let dir = scratch("plan-suppress");
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).expect("data folder");
+        let path = data.join(RUN_CONFIG_FILE);
+        std::fs::write(&path, b"{ definitely not json").expect("corrupt config fixture");
+        std::fs::write(data.join("run_settings.json"), br#"{"mode":"plan"}"#).expect("plan settings");
+        let (_, cfg) = run_config(&dir, &data).expect("in-memory default config");
+        assert_eq!(cfg, default_launch_config(), "Plan Mode returns the default without writing");
+        assert!(backups(&data, &path).is_empty(), "Plan Mode must not create .corrupt backups");
+        assert!(purge_ghost_model(&dir, &data).is_empty(), "Plan Mode ghost purge is a no-op");
+        assert_eq!(std::fs::read_dir(&data).expect("data entries").count(), 2, "no write side effects");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

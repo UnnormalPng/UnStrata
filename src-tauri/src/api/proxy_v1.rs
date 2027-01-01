@@ -5,7 +5,6 @@
 
 use super::{ApiError, BoxBody, BufBody, Bytes, Frame, SizeHint, boxed, json};
 use crate::engine;
-use futures::Stream;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Response, StatusCode, Uri};
 use std::future::Future;
@@ -57,6 +56,17 @@ fn is_primary_inference(path: &str) -> bool {
         path,
         "/v1/chat/completions" | "/v1/responses" | "/v1/messages"
     )
+}
+
+fn proxy_session(body: &Bytes) -> Option<String> {
+    let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    value
+        .get("sessionId")
+        .or_else(|| value.get("session_id"))
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 fn secure_eq(left: &str, right: &str) -> bool {
@@ -331,6 +341,16 @@ pub(crate) struct RecoveryConfig {
     pub(crate) restart: Option<RestartHook>,
     pub(crate) bump_generation: Option<GenerationHook>,
     pub(crate) log: Option<LogHook>,
+    pub(crate) response_timeout: Option<Duration>,
+    pub(crate) stream_idle_timeout: Option<Duration>,
+    pub(crate) abort_state: Option<Arc<crate::AppState>>,
+}
+
+#[derive(Clone)]
+struct ProxyCancel {
+    state: Arc<crate::AppState>,
+    ticket: crate::StreamTicket,
+    cut_rx: watch::Receiver<u64>,
 }
 
 impl RecoveryConfig {
@@ -343,6 +363,9 @@ impl RecoveryConfig {
             restart: None,
             bump_generation: None,
             log: None,
+            response_timeout: Some(Duration::from_secs(crate::compat::DEFAULT_RESPONSE_TIMEOUT_SEC)),
+            stream_idle_timeout: Some(Duration::from_secs(crate::compat::DEFAULT_STREAM_IDLE_TIMEOUT_SEC)),
+            abort_state: None,
         }
     }
 }
@@ -410,21 +433,45 @@ impl Drop for UpstreamCancelGuard {
     }
 }
 
-type UpstreamStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
+type UpstreamStream = super::UpstreamStream;
 
 /// The same guard moves into this body on the headers handoff. Dropping the body drops the upstream
 /// stream first, closing the socket, and only then arms the recovery path.
 pub(crate) struct ProxyUpstreamBody {
     inner: Option<UpstreamStream>,
     guard: Option<UpstreamCancelGuard>,
+    state: Option<Arc<crate::AppState>>,
+    ticket: Option<crate::StreamTicket>,
 }
 
 impl ProxyUpstreamBody {
-    fn new(stream: UpstreamStream, guard: Option<UpstreamCancelGuard>) -> Self {
+    fn new(
+        stream: UpstreamStream,
+        guard: Option<UpstreamCancelGuard>,
+        state: Option<Arc<crate::AppState>>,
+        ticket: Option<crate::StreamTicket>,
+    ) -> Self {
         Self {
             inner: Some(stream),
             guard,
+            state,
+            ticket,
         }
+    }
+
+    fn cut(&mut self) -> bool {
+        let Some(state) = self.state.clone() else { return false; };
+        let Some(ticket) = self.ticket.clone() else { return false; };
+        if !state.stream_cut(&ticket) {
+            return false;
+        }
+        if let Some(inner) = self.inner.take() {
+            super::abort_upstream(inner, &state);
+        }
+        if let Some(guard) = self.guard.take() {
+            guard.disarm();
+        }
+        true
     }
 }
 
@@ -437,17 +484,25 @@ impl hyper::body::Body for ProxyUpstreamBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, ApiError>>> {
         let this = self.get_mut();
+        if this.cut() {
+            return Poll::Ready(Some(Err(ApiError(String::from("upstream stopped")))));
+        }
         let Some(inner) = this.inner.as_mut() else {
             return Poll::Ready(None);
         };
         match inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
-            Poll::Ready(Some(Err(_))) => {
-                this.inner.take();
+            Poll::Ready(Some(Err(err))) => {
+                let inner = this.inner.take();
+                if let Some(state) = this.state.clone() {
+                    if let Some(inner) = inner {
+                        super::abort_upstream(inner, &state);
+                    }
+                }
                 if let Some(guard) = this.guard.take() {
                     drop(guard);
                 }
-                Poll::Ready(Some(Err(ApiError(String::from("upstream stream failed")))))
+                Poll::Ready(Some(Err(ApiError(err.to_string()))))
             }
             Poll::Ready(None) => {
                 this.inner.take();
@@ -456,7 +511,14 @@ impl hyper::body::Body for ProxyUpstreamBody {
                 }
                 Poll::Ready(None)
             }
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                if let (Some(state), Some(ticket)) = (this.state.clone(), this.ticket.clone()) {
+                    if !state.park_stream(&ticket, cx.waker()) && this.cut() {
+                        return Poll::Ready(Some(Err(ApiError(String::from("upstream stopped")))));
+                    }
+                }
+                Poll::Pending
+            }
         }
     }
 
@@ -471,7 +533,14 @@ impl hyper::body::Body for ProxyUpstreamBody {
 
 impl Drop for ProxyUpstreamBody {
     fn drop(&mut self) {
-        self.inner.take();
+        if let (Some(state), Some(ticket)) = (&self.state, &self.ticket) {
+            state.unpark_stream(ticket.id);
+        }
+        if let Some(inner) = self.inner.take() {
+            if let Some(state) = self.state.clone() {
+                super::abort_upstream(inner, &state);
+            }
+        }
         self.guard.take();
     }
 }
@@ -501,38 +570,103 @@ where
 async fn send_request(
     request: reqwest::RequestBuilder,
     authenticate: bool,
-) -> Result<reqwest::Response, reqwest::Error> {
+    timeout: Option<Duration>,
+    cancel: Option<ProxyCancel>,
+) -> Result<reqwest::Response, String> {
     let request = if authenticate {
         engine::with_engine_auth(request)
     } else {
         request
     };
-    request.send().await
+    if let Some(mut cancel) = cancel {
+        return super::prompt::send_with_header_timeout_and_cut_for(
+            request,
+            &cancel.state,
+            &cancel.ticket,
+            &mut cancel.cut_rx,
+            timeout,
+        )
+        .await;
+    }
+    match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, request.send())
+            .await
+            .map_err(|_| String::from("upstream response headers timed out"))?
+            .map_err(|err| err.to_string()),
+        None => request.send().await.map_err(|err| err.to_string()),
+    }
 }
 
 async fn finish_upstream(
     response: reqwest::Response,
     guard: Option<UpstreamCancelGuard>,
+    buffered_timeout: Option<Duration>,
+    idle_timeout: Option<Duration>,
+    cancel: Option<ProxyCancel>,
 ) -> Response<BoxBody> {
     let status = response.status();
     let headers = response.headers().clone();
+    let abort_state = cancel
+        .as_ref()
+        .map(|cancel| cancel.state.clone())
+        .or_else(|| guard.as_ref().and_then(|guard| guard.recovery.abort_state.clone()));
     let event_stream = headers
         .get("content-type")
         .and_then(|value| value.to_str().ok())
         .map(|value| value.to_ascii_lowercase().starts_with("text/event-stream"))
         .unwrap_or(false);
     if status.is_success() && event_stream {
-        let stream: UpstreamStream = Box::pin(response.bytes_stream());
-        let body = ProxyUpstreamBody::new(stream, guard);
+        let stream = super::idle_timeout_stream(Box::pin(response.bytes_stream()), idle_timeout);
+        let ticket = cancel.as_ref().map(|cancel| cancel.ticket.clone());
+        let body = ProxyUpstreamBody::new(stream, guard, abort_state, ticket);
         return build_upstream_response(status, &headers, body, true, None);
     }
 
-    let buffered = crate::net_guards::bounded_io::read_response_capped(response, 64 * 1024 * 1024).await;
+    let read = crate::net_guards::bounded_io::read_response_capped(response, 64 * 1024 * 1024);
+    let read = async move {
+        match buffered_timeout {
+            Some(timeout) => tokio::time::timeout(timeout, read)
+                .await
+                .map_err(|_| String::from("upstream response body timed out")),
+            None => Ok(read.await),
+        }
+    };
+    let buffered: Result<Result<Vec<u8>, crate::net_guards::bounded_io::ReadCapError>, String> =
+        if let Some(mut cancel) = cancel {
+            match super::prompt::race_stream_cut(
+                read,
+                &cancel.state,
+                &cancel.ticket,
+                &mut cancel.cut_rx,
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    super::prompt::abort_buffered_upstream(&cancel.state);
+                    if let Some(guard) = guard {
+                        guard.disarm();
+                    }
+                    return json(
+                        serde_json::json!({"error": {"message": "upstream stopped", "type": "server_error"}, "stopped": true}),
+                        StatusCode::OK,
+                    );
+                }
+            }
+        } else {
+            read.await
+        };
+    let failed = !matches!(&buffered, Ok(Ok(_)));
+    if failed {
+        if let Some(state) = abort_state {
+            super::prompt::abort_buffered_upstream(&state);
+        }
+    }
     if let Some(guard) = guard {
         guard.disarm();
     }
     match buffered {
-        Ok(bytes) => {
+        Ok(Ok(bytes)) => {
             let exact_len = bytes.len();
             build_upstream_response(
                 status,
@@ -542,11 +676,11 @@ async fn finish_upstream(
                 Some(exact_len),
             )
         }
-        Err(crate::net_guards::bounded_io::ReadCapError::TooLarge(limit)) => json(
+        Ok(Err(crate::net_guards::bounded_io::ReadCapError::TooLarge(limit))) => json(
             serde_json::json!({"error": {"message": format!("the upstream response body exceeded the {limit}-byte limit"), "type": "server_error"}}),
             StatusCode::BAD_GATEWAY,
         ),
-        Err(crate::net_guards::bounded_io::ReadCapError::Transport(_)) => json(
+        Ok(Err(crate::net_guards::bounded_io::ReadCapError::Transport(_))) | Err(_) => json(
             serde_json::json!({"error": {"message": "the upstream response body could not be read", "type": "server_error"}}),
             StatusCode::BAD_GATEWAY,
         ),
@@ -607,12 +741,37 @@ pub(crate) async fn proxy(
             StatusCode::METHOD_NOT_ALLOWED,
         );
     }
+    let primary = is_primary_inference(path);
+    let response_timeout = if primary {
+        recovery.response_timeout
+    } else {
+        Some(super::LOOPBACK_PROBE_TIMEOUT)
+    };
+    let buffered_timeout = if primary {
+        recovery.response_timeout
+    } else {
+        Some(super::BUFFERED_TIMEOUT)
+    };
+    let idle_timeout = if primary {
+        recovery.stream_idle_timeout
+    } else {
+        Some(super::LOOPBACK_PROBE_TIMEOUT)
+    };
+    let cancel = if primary {
+        recovery.abort_state.as_ref().map(|state| ProxyCancel {
+            state: state.clone(),
+            ticket: state.open_stream(proxy_session(&body)),
+            cut_rx: state.stream_cut_tx.subscribe(),
+        })
+    } else {
+        None
+    };
     let request = make_request(&method, uri, &headers, body, &upstream_base);
-    if !is_primary_inference(path) {
+    if !primary {
         // This branch includes count_tokens and models. It intentionally has no Slot 0 guard and no
         // recovery runner, so a busy primary stream cannot block a metadata or token-count call.
-        return match send_request(request, authenticate_upstream).await {
-            Ok(response) => finish_upstream(response, None).await,
+        return match send_request(request, authenticate_upstream, response_timeout, None).await {
+            Ok(response) => finish_upstream(response, None, buffered_timeout, idle_timeout, None).await,
             Err(_) => connect_error(),
         };
     }
@@ -624,14 +783,25 @@ pub(crate) async fn proxy(
         return slot_busy_response();
     };
     let (sender, receiver) = tokio::sync::oneshot::channel();
+    let task_cancel = cancel.clone();
     let task = tokio::spawn(async move {
-        let result = send_request(request, authenticate_upstream).await;
+        let result = send_request(request, authenticate_upstream, response_timeout, task_cancel).await;
         let _ = sender.send(result);
     });
     let guard = UpstreamCancelGuard::new(slot, task.abort_handle(), recovery);
     match receiver.await {
-        Ok(Ok(response)) => finish_upstream(response, Some(guard)).await,
+        Ok(Ok(response)) => finish_upstream(
+            response,
+            Some(guard),
+            buffered_timeout,
+            idle_timeout,
+            cancel,
+        )
+        .await,
         Ok(Err(_)) | Err(_) => {
+            if let Some(state) = guard.recovery.abort_state.clone() {
+                super::prompt::abort_buffered_upstream(&state);
+            }
             guard.disarm();
             connect_error()
         }

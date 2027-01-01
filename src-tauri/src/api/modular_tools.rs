@@ -723,9 +723,10 @@ fn with_truncation_marker(bytes: Vec<u8>, truncated: bool) -> Vec<u8> {
     if !truncated {
         return bytes;
     }
-    let mut text = String::from_utf8_lossy(&bytes).to_string();
-    text.push_str("\n...[TRUNCATED]...");
-    text.into_bytes()
+    // Append ASCII marker bytes without lossy-decoding the capture before the shared decoder runs.
+    let mut marked = bytes;
+    marked.extend_from_slice(b"\n...[TRUNCATED]...");
+    marked
 }
 
 pub(crate) fn push_bounded_chunk(data: &mut Vec<u8>, truncated: &mut bool, chunk: &[u8], cap: usize) {
@@ -804,16 +805,16 @@ pub(crate) async fn run_process(
     outcome
 }
 
-/// A console program writes bytes, not UTF-8. A capture that is already UTF-8 is used as it is;
-/// anything else is read as the machine's own ANSI code page through the lossy path, so a tool that
-/// prints one cp1251 line does not arrive as replacement ink.
+/// Child stdout/stderr are byte captures, not files to re-encode. Reuse the command decoder's UTF-8,
+/// CP866/CP1251 and Windows code-page contract; only this capture path removes a leading UTF-8 BOM.
 fn decode_capture(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes).to_string();
+    let decoded = crate::api::tools::decode_capture(bytes);
+    let text = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
     if text.chars().count() > MODULAR_MAX_OUTPUT_CHARS {
         let head: String = text.chars().take(MODULAR_MAX_OUTPUT_CHARS).collect();
         return format!("{head}\n...[TRUNCATED]...");
     }
-    text
+    text.to_string()
 }
 
 /// The JSON a tool is handed on stdin: the arguments object exactly as the caller sent it. Kept pure so
@@ -966,7 +967,7 @@ pub(crate) async fn run_with_plan_mode(exe_dir: &Path, data_dir: &Path, body: &[
     };
     // The approval door is checked after the request shape, so a malformed call is answered as the
     // malformed call it is (400) rather than borrowing the door's 403, and before anything is started.
-    if entry.manifest.approval_required && parsed.get("approval").and_then(Value::as_bool) != Some(true) {
+    if entry.manifest.approval_required && !chat_granted(data_dir, &id) {
         return (
             serde_json::json!({
                 "ok": false,
@@ -975,7 +976,7 @@ pub(crate) async fn run_with_plan_mode(exe_dir: &Path, data_dir: &Path, body: &[
                 "approval_required": true,
                 "name": described["name"],
                 "error": format!(
-                    "{} asks the person before it runs and this call carried no approval. Nothing was started. Run it from App settings -> Tools (Test Run), or turn on Allow in chat for it and call again.",
+                    "{} asks the person before it runs and no grant is recorded. Nothing was started. Run it from App settings -> Tools (Test Run), or turn on Allow in chat for it and call again.",
                     described["name"].as_str().unwrap_or(id.as_str())
                 ),
             }),
@@ -1134,7 +1135,7 @@ pub(crate) async fn run_http(entry: &Found, args: &Value, timeout_ms: u64) -> (V
                     return (answer, StatusCode::OK);
                 }
             };
-            let text = String::from_utf8_lossy(&with_truncation_marker(bytes, truncated)).to_string();
+            let text = decode_capture(&with_truncation_marker(bytes, truncated));
             let mut answer = base;
             answer["http_status"] = Value::from(code);
             answer["duration_ms"] = Value::from(started.elapsed().as_millis() as u64);
@@ -1216,6 +1217,26 @@ pub(crate) fn toggle(data_dir: &Path, body: &[u8]) -> (Value, StatusCode) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_decoder_handles_cyrillic_pages_and_bom() {
+        let phrase = "Привет мир";
+        assert_eq!(decode_capture(phrase.as_bytes()), phrase);
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(phrase.as_bytes());
+        assert_eq!(decode_capture(&with_bom), phrase);
+        assert_eq!(decode_capture(b"plain ASCII capture"), "plain ASCII capture");
+        let cp866 = [0x8F, 0xE0, 0xA8, 0xA2, 0xA5, 0xE2, 0x20, 0xAC, 0xA8, 0xE0];
+        assert_eq!(decode_capture(&cp866), phrase);
+        let cp1251 = [0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2, 0x20, 0xEC, 0xE8, 0xF0];
+        assert_eq!(decode_capture(&cp1251), phrase);
+    }
+
+    #[test]
+    fn invalid_capture_bytes_keep_the_ascii_tail_without_panicking() {
+        let decoded = decode_capture(&[0xF0, 0x28, 0x8C, 0x28]);
+        assert!(decoded.ends_with('('), "invalid bytes must not drop the ASCII tail: {decoded:?}");
+    }
 
     /// A scratch folder under the system temp folder, removed when the test ends: a real path on a real
     /// disk, so nothing here is a stand-in for the filesystem, and nothing is written into the release.
@@ -1662,7 +1683,11 @@ mod tests {
         assert_eq!(answer["status"], "approval_required", "{answer}");
         assert_eq!(answer["approval_required"], Value::Bool(true), "the UI reads the flag to raise the card");
         let (answer, status) = run(&exe_dir, &data_dir, br#"{"id":"quiet_tool","args":{},"approval":true}"#).await;
-        assert_eq!(status, StatusCode::OK, "past the door the tool really runs: {answer}");
+        assert_eq!(status, StatusCode::FORBIDDEN, "a caller cannot assert approval without a grant: {answer}");
+        let granted = grant(&exe_dir, &data_dir, br#"{"id":"quiet_tool","allowed":true}"#);
+        assert_eq!(granted.1, StatusCode::OK, "the person can grant the tool: {granted:?}");
+        let (answer, status) = run(&exe_dir, &data_dir, br#"{"id":"quiet_tool","args":{}}"#).await;
+        assert_eq!(status, StatusCode::OK, "a granted tool really runs: {answer}");
         assert_eq!(answer["status"], "error", "and the missing program is the next fact: {answer}");
         // Arguments that are not an object are refused before anything is written to a pipe.
         let (answer, status) = run(&exe_dir, &data_dir, br#"{"id":"quiet_tool","args":"hello"}"#).await;

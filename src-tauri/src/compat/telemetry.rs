@@ -41,10 +41,10 @@ mod telemetry {
     const ADAPTER_GET_DESC1_SLOT: usize = 10;
     const ADAPTER_QUERY_VIDEO_MEMORY_SLOT: usize = 17;
     const RELEASE_SLOT: usize = 2;
-    /// A plausible card is between 256 MB and 64 GB. A read outside that range is garbage and is
-    /// dropped rather than shown.
+    /// A plausible card is between 256 MB and 1024 GiB. The upper bound rejects overflow while
+    /// leaving room for large workstation cards and unified-memory adapters.
     const VRAM_MIN_BYTES: u64 = 256 * 1024 * 1024;
-    const VRAM_MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+    const VRAM_MAX_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 
     /// DXGI_ADAPTER_DESC1. The field order is the SDK's: description, vendor, device, subsystem,
     /// revision, the three memory sizes, the LUID and only then the flags. A struct that drifts reads
@@ -190,7 +190,7 @@ mod telemetry {
             return None;
         }
         let make = sym::<CreateDXGIFactory1Fn>(lib, b"CreateDXGIFactory1\0");
-        let mut best: Option<(String, u64, u64)> = None;
+        let mut best: Option<(String, u64, u64, bool)> = None;
         if let Some(make) = make {
             let mut factory: *mut c_void = std::ptr::null_mut();
             if make(&IID_IDXGIFACTORY1, &mut factory) == 0 && !factory.is_null() {
@@ -224,12 +224,24 @@ mod telemetry {
                         flags: 0,
                     };
                     if get_desc(adapter, &mut desc) == 0 {
-                        // A software or a remote adapter is not a card this machine can spend.
-                        if desc.flags & (ADAPTER_FLAG_SOFTWARE | ADAPTER_FLAG_REMOTE) != 0 {
+                        let name = String::from_utf16_lossy(&desc.description)
+                            .trim_end_matches('\0')
+                            .trim()
+                            .to_string();
+                        // Software, remote, and Microsoft vendor renderers are never hardware cards.
+                        if desc.flags & (ADAPTER_FLAG_SOFTWARE | ADAPTER_FLAG_REMOTE) != 0
+                            || desc.vendor_id == 0x1414
+                            || name.to_ascii_lowercase().contains("microsoft basic render driver")
+                        {
                             release(adapter);
                             continue;
                         }
-                        let total = desc.dedicated_video_memory as u64;
+                        let unified = desc.dedicated_video_memory == 0;
+                        let total = if unified {
+                            desc.shared_system_memory as u64
+                        } else {
+                            desc.dedicated_video_memory as u64
+                        };
                         if (VRAM_MIN_BYTES..=VRAM_MAX_BYTES).contains(&total) {
                             let mut usage = VideoMemoryInfo {
                                 budget: 0,
@@ -239,20 +251,24 @@ mod telemetry {
                             };
                             // Node 0 is the only node a single-card machine has.
                             let used = if query_usage(adapter, 0, SEGMENT_LOCAL, &mut usage) == 0 {
-                                usage.current_usage.min(total as usize) as u64
+                                (usage.current_usage as u64).min(total)
                             } else {
                                 0
                             };
-                            let name = String::from_utf16_lossy(&desc.description)
-                                .trim_end_matches('\0')
-                                .trim()
-                                .to_string();
                             let better = match &best {
-                                Some((_, previous, _)) => total > *previous,
+                                Some((_, previous, _, previous_unified)) => {
+                                    if *previous_unified && !unified {
+                                        true
+                                    } else if *previous_unified == unified {
+                                        total > *previous
+                                    } else {
+                                        false
+                                    }
+                                }
                                 None => true,
                             };
                             if !name.is_empty() && better {
-                                best = Some((name, total, used));
+                                best = Some((name, total, used, unified));
                             }
                         }
                     }
@@ -262,7 +278,7 @@ mod telemetry {
             }
         }
         unsafe { FreeLibrary(lib) };
-        best
+        best.map(|(name, total, used, _)| (name, total, used))
     }
 
     /// DEVMODEW, the wingdi.h layout, field by field. The published sizes of this struct disagree
@@ -520,34 +536,14 @@ pub fn hardware_bundle(state: &AppState) -> Value {
     let util = gpu["gpuUtilization"].as_u64().unwrap_or(0) as f64;
     let gpu_vendor = gpu["vendor"].as_str().unwrap_or("unknown").to_string();
     let gpu_source = snap["gpuSource"].as_str().unwrap_or("unknown").to_string();
-    // DXGI is the second source: it names the adapter, states its dedicated VRAM and answers the live
-    // usage through QueryVideoMemoryInfo. NVML wins when it answered, because it also knows the
-    // temperature, the power draw and the PCIe link; when NVML is absent the DXGI reading is used.
-    let dxgi = unsafe { telemetry::gpu() };
-    let (gpu_name, vram_total_bytes, vram_used_bytes, gpu_source) = match dxgi {
-        Some((card, total, used)) if nvml_total_bytes == 0 => (card, total, used, String::from("dxgi")),
-        Some((card, _, _)) => (
-            if nvml_name.is_empty() { card } else { nvml_name },
-            nvml_total_bytes,
-            nvml_used_bytes,
-            gpu_source,
-        ),
-        None => (
-            if nvml_name.is_empty() { String::from("Unknown GPU") } else { nvml_name },
-            nvml_total_bytes,
-            nvml_used_bytes,
-            gpu_source,
-        ),
-    };
-    // The last door for the card size: NVML and the DXGI descriptor both answered nothing (a cold
-    // driver on the first call, an adapter 0 that is the integrated chip). The hardware probe walks
-    // NVML with retries and the discrete DXGI adapter, and its remembered measurement fills the gap
-    // so "Graphics memory" never reads unmeasured on a supported card, engine stopped or not.
-    let vram_total_bytes = if vram_total_bytes == 0 {
-        hardware::gpu_vram_mib().saturating_mul(1024 * 1024)
-    } else {
-        vram_total_bytes
-    };
+    // This second probe contributes presence only. It never supplies a name, total, or usage field
+    // to the snapshot's selected NVML/DXGI reading.
+    let dxgi_present = unsafe { telemetry::gpu() }.is_some();
+    // Use the complete reading selected by hardware::snapshot. A second DXGI probe must never be
+    // matched to an NVML index or used to fill only some fields of the same card.
+    let gpu_name = if nvml_name.is_empty() { String::from("Unknown GPU") } else { nvml_name };
+    let vram_total_bytes = nvml_total_bytes;
+    let vram_used_bytes = nvml_used_bytes;
     let vram_used_bytes = vram_used_bytes.min(vram_total_bytes);
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     let vram_total = vram_total_bytes as f64 / GIB;
@@ -560,7 +556,7 @@ pub fn hardware_bundle(state: &AppState) -> Value {
         "amd" | "intel" => "vulkan",
         _ => "unknown",
     };
-    let has_gpu = vram_total > 0.0;
+    let has_gpu = hardware::gpu_present() || dxgi_present;
     // PCIe is a real NVML reading, and NVML answers bytes that are actually crossing the link  - 
     // including desktop compositing while the model is idle. The tile shows the measurement;
     // `busActive` is the separate honest answer to "is THIS server pushing frames right now", which

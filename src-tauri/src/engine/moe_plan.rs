@@ -890,26 +890,80 @@ pub fn ubatch_for(delay_ms: Option<u32>) -> usize {
 
 /// The thread count for one engine child: the physical cores this CPU has, capped so the window and
 /// WebView2 keep a core of their own.
-pub fn threads_for(physical_cores: usize) -> usize {
-    engine_threading(physical_cores).0
-}
-
-/// Performance Package 3: the thread count AND the affinity mask for one engine child. Core 0 is the
-/// core Windows spends on interrupts, the desktop and the first responder of every foreground window;
-/// on a machine with six or more physical cores the engine leaves it behind outright - seven threads
-/// on an eight-core PC, bound to cores 1..7 - so a decode burst never competes with the person's own
-/// window. Below six cores there is no core to spare: every core works and the mask answers 0, which
-/// means "do not bind". The mask covers logical processors; children created after the bind inherit
-/// it, so one call on the spawned worker covers the whole engine tree.
-pub fn engine_threading(physical_cores: usize) -> (usize, u64) {
+fn thread_count_for(physical_cores: usize) -> usize {
     let cores = physical_cores.max(1);
     if cores >= 6 {
-        let threads = (cores - 1).min(MAX_ENGINE_THREADS);
-        let mask = if cores >= 64 { u64::MAX & !1u64 } else { ((1u64 << cores) - 1) & !1u64 };
-        (threads, mask)
+        (cores - 1).min(MAX_ENGINE_THREADS)
     } else {
-        (cores.min(MAX_ENGINE_THREADS), 0)
+        cores.min(MAX_ENGINE_THREADS)
     }
+}
+
+pub fn threads_for(physical_cores: usize) -> usize {
+    thread_count_for(physical_cores)
+}
+
+/// Select one logical processor from every physical core's real Windows group mask, while keeping
+/// logical CPU 0 free. If the first core has a sibling, select that sibling instead of dropping the
+/// physical core; if it has only CPU 0, skip that core. Every other core contributes its lowest
+/// logical processor. The affinity set is not a worker list: the existing thread-count cap remains
+/// separate, and no P/E classification is invented. Unknown topology, multiple Windows processor
+/// groups, and more than 64 logical processors always return mask zero. `system_mask` is intersected
+/// after selection so a restricted Windows affinity policy cannot produce ERROR_INVALID_PARAMETER.
+pub fn engine_threading_for_topology(topology: &[crate::hardware::CoreTopology]) -> (usize, u64) {
+    engine_threading_for_topology_with_system_mask(topology, u64::MAX)
+}
+
+pub fn engine_threading_for_topology_with_system_mask(
+    topology: &[crate::hardware::CoreTopology],
+    system_mask: u64,
+) -> (usize, u64) {
+    if topology.is_empty() {
+        return (1, 0);
+    }
+    let logical = topology.iter().try_fold(0usize, |total, core| {
+        total.checked_add(core.mask.count_ones() as usize)
+    });
+    let safe = logical.is_some_and(|count| count > 0 && count <= 64)
+        && topology.len() <= 64
+        && topology.iter().all(|core| core.group == 0 && core.mask != 0);
+    let threads = thread_count_for(topology.len());
+    if !safe || topology.len() < 6 || system_mask == 0 {
+        return (threads, 0);
+    }
+    let mut cores = topology.to_vec();
+    cores.sort_by_key(|core| core.mask.trailing_zeros());
+    let mut mask = 0u64;
+    for (index, core) in cores.into_iter().enumerate() {
+        let selected = if index == 0 && core.mask & 1 != 0 {
+            let Some(lowest) = 1u64.checked_shl(core.mask.trailing_zeros()) else {
+                return (threads, 0);
+            };
+            let sibling = core.mask & !lowest;
+            if sibling == 0 {
+                continue;
+            }
+            sibling.trailing_zeros()
+        } else {
+            core.mask.trailing_zeros()
+        };
+        let Some(bit) = 1u64.checked_shl(selected) else {
+            return (threads, 0);
+        };
+        mask |= bit;
+    }
+    // CPU 0 is reserved even if a malformed synthetic topology overlaps core masks.
+    (threads, mask & system_mask & !1u64)
+}
+
+/// The production entry point reads real Windows topology. If that topology cannot be proven safe,
+/// it returns the conservative thread count with no affinity mask.
+pub fn engine_threading(physical_cores: usize) -> (usize, u64) {
+    let threads = thread_count_for(physical_cores);
+    let Some(topology) = crate::hardware::cpu_affinity_topology() else {
+        return (threads, 0);
+    };
+    engine_threading_for_topology(&topology)
 }
 
 /// The architecture style the plan was made for, spelled out so a screen can say which Qwen family it
@@ -1067,7 +1121,7 @@ pub fn looped_moe_outer_first_offload(loop_start: u64, loop_end: u64, total_laye
 
 #[cfg(test)]
 mod guards {
-    use super::{build_plan, engine_threading, gguf_facts, help_supports, looped_moe_outer_first_offload, plan_split, sha256_hex, ubatch_for, threads_for, MoEFacts, RESERVE_MIN_MIB, RESERVE_MAX_MIB};
+    use super::{build_plan, engine_threading_for_topology, engine_threading_for_topology_with_system_mask, gguf_facts, help_supports, looped_moe_outer_first_offload, plan_split, sha256_hex, ubatch_for, threads_for, MoEFacts, RESERVE_MIN_MIB, RESERVE_MAX_MIB};
     use std::path::Path;
     use std::fs::{create_dir_all, remove_dir_all, write};
 
@@ -1310,18 +1364,54 @@ mod guards {
         return;
     }
 
-    /// Performance Package 3: six or more physical cores leave core 0 to the machine; fewer take
-    /// every core and no mask at all.
     #[test]
-    fn the_engine_binds_away_from_core_zero_only_when_a_core_can_be_spared() {
-        assert_eq!(engine_threading(8), (7, 0xFE), "an 8-core PC: seven threads, cores 1..7, core 0 free");
-        assert_eq!(engine_threading(6), (5, 0x3E), "six cores still spare one");
-        assert_eq!(engine_threading(5), (5, 0), "five cores keep every core and bind nothing");
-        assert_eq!(engine_threading(0), (1, 0), "an unknown topology gets one worker and no mask");
-        let (threads, mask) = engine_threading(16);
-        assert_eq!(threads, 8, "the count stays capped at eight workers");
-        assert_eq!(mask, 0xFFFE, "but the window may still spread across all fifteen non-zero cores");
-        assert_eq!(engine_threading(64).1, u64::MAX & !1u64, "a 64-core box never shifts past the mask's width");
+    fn engine_affinity_uses_real_logical_topology() {
+        let core = |mask: u64| crate::hardware::CoreTopology { group: 0, mask };
+        // Eight physical cores, two interleaved logical processors each. CPU 0 is reserved, so the
+        // first core contributes its sibling (bit 1); the others contribute 2, 4, ... 14. No core
+        // contributes both HT siblings and no mask is a contiguous physical-core bit field.
+        let smt: Vec<_> = (0..8).map(|index| core(0b11 << (index * 2))).collect();
+        assert_eq!(engine_threading_for_topology(&smt), (7, 0x5556));
+        assert_eq!(engine_threading_for_topology(&smt).1.count_ones(), 8);
+        let non_smt: Vec<_> = (0..12).map(|index| core(1u64 << index)).collect();
+        assert_eq!(engine_threading_for_topology(&non_smt), (8, 0xFFE));
+        // Six SMT P cores (12 logical) plus eight non-SMT E cores (8 logical).
+        let mut hybrid: Vec<_> = (0..6).map(|index| core(0b11 << (index * 2))).collect();
+        hybrid.extend((12..20).map(|index| core(1u64 << index)));
+        let (threads, mask) = engine_threading_for_topology(&hybrid);
+        assert_eq!(threads, 8, "the worker cap is separate from the affinity set");
+        assert_eq!(mask, 0xFF556, "one logical CPU from each of 14 physical cores, with CPU 0 free");
+        assert_eq!(mask.count_ones(), 14);
+        assert_eq!(mask & 1, 0, "the established core-0 reservation holds");
+        let small = vec![core(1), core(2), core(4), core(8), core(16)];
+        assert_eq!(engine_threading_for_topology(&small), (5, 0));
+    }
+
+    #[test]
+    fn engine_affinity_intersects_system_mask_without_shift_overflow() {
+        let core = |mask: u64| crate::hardware::CoreTopology { group: 0, mask };
+        let smt: Vec<_> = (0..8).map(|index| core(0b11 << (index * 2))).collect();
+        assert_eq!(
+            engine_threading_for_topology_with_system_mask(&smt, 0x5554).1,
+            0x5554,
+            "the Windows system mask trims the selected set"
+        );
+        assert_eq!(engine_threading_for_topology_with_system_mask(&smt, 0).1, 0);
+        let high = vec![core(1u64 << 63), core(1), core(2), core(4), core(8), core(16)];
+        let mask = engine_threading_for_topology_with_system_mask(&high, u64::MAX).1;
+        assert_eq!(mask & (1u64 << 63), 1u64 << 63, "bit 63 is checked, never shifted past");
+        assert_eq!(mask & 1, 0, "CPU 0 remains reserved after intersection");
+    }
+
+    #[test]
+    fn engine_affinity_fails_closed_for_large_or_unknown_topology() {
+        let core = |mask: u64| crate::hardware::CoreTopology { group: 0, mask };
+        let large: Vec<_> = (0..65).map(|_| core(1)).collect();
+        assert_eq!(engine_threading_for_topology(&large), (8, 0));
+        let mut grouped = large;
+        grouped[0].group = 1;
+        assert_eq!(engine_threading_for_topology(&grouped), (8, 0));
+        assert_eq!(engine_threading_for_topology(&[]), (1, 0));
     }
 
     #[test]

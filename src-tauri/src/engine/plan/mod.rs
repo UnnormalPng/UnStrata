@@ -304,6 +304,10 @@ pub struct LaunchOverrides {
     pub kv_resident: Option<u64>,
     /// Engine build number from cached capabilities, used to scope build-specific warnings (e.g. #30860).
     pub build_number: Option<u64>,
+    /// Internal measured facts for deterministic planning tests. They are not run-config keys and
+    /// default to a live probe, preserving the existing public builder signature.
+    pub gpu_present: Option<bool>,
+    pub vram_total_mib: Option<u64>,
 }
 
 /// The first spelling the binary's own page names, so the short form rides when it exists and the
@@ -591,7 +595,13 @@ pub fn llama_server_argv_with_overrides(
     // Spec flags were computed above (before -ub) and are appended after offload below.
     let mtp_headroom_mib: u64 = if spec_arms_mtp && vram_room_mib > 300 { 300 } else { 0 };
     let effective_vram_room_mib = vram_room_mib.saturating_sub(mtp_headroom_mib);
-    let over_vram = effective_vram_room_mib > 0 && footprint_bytes / (1024 * 1024) > effective_vram_room_mib;
+    let gpu_present = overrides
+        .gpu_present
+        .unwrap_or_else(crate::hardware::gpu_present);
+    let vram_total_mib = overrides
+        .vram_total_mib
+        .unwrap_or_else(crate::hardware::gpu_vram_mib);
+    let over_vram = gpu_present && footprint_bytes / (1024 * 1024) > effective_vram_room_mib;
     if mtp_headroom_mib > 0 {
         notes.push(format!("draft-mtp VRAM headroom: reserved {mtp_headroom_mib} MiB (effective room {effective_vram_room_mib} MiB)"));
     }
@@ -630,11 +640,12 @@ pub fn llama_server_argv_with_overrides(
         scan,
         over_vram,
         moe_cache_room_mib,
+        vram_total_mib,
         spec_arms_mtp,
         expert_vram_coverage,
         overrides,
     );
-    offload::offload_block(&mut args, &mut notes, help, scan, over_vram, effective_vram_room_mib, footprint_bytes, free_ram_bytes, overrides);
+    offload::offload_block(&mut args, &mut notes, help, scan, over_vram, effective_vram_room_mib, gpu_present, footprint_bytes, free_ram_bytes, overrides);
     // CPU-offloaded MoE decode is sensitive to OS thread scheduling latency on Windows; raise
     // worker priority (--prio 2) and spin-poll (--poll 0) when the binary exposes them.
     if scan.is_some_and(|s| s.has_experts && over_vram) {
@@ -1546,7 +1557,7 @@ mod fixture_tests {
         let model = pass5a_scan(80u64 << 30, true);
         super::offload::offload_block(
             &mut args, &mut notes, "-ot REGEX\n-ngl N\n--fit [on|off]\n-lm MODE\n--cache-disk\n",
-            Some(&model), true, 1, model.total_bytes, 0, &LaunchOverrides::default(),
+            Some(&model), true, 1, true, model.total_bytes, 0, &LaunchOverrides::default(),
         );
         assert_eq!(pass5a_count_fit(&args), 1, "managed offload emits one fit switch");
         assert!(args.windows(2).any(|pair| matches!(pair[0].as_str(), "--fit" | "-fit") && pair[1] == "off"));
@@ -1556,9 +1567,45 @@ mod fixture_tests {
         let mut legacy_notes = Vec::new();
         super::offload::offload_block(
             &mut legacy_args, &mut legacy_notes, "-ot REGEX\n-ngl N\n-lm MODE\n",
-            Some(&model), true, 1, model.total_bytes, 0, &LaunchOverrides::default(),
+            Some(&model), true, 1, true, model.total_bytes, 0, &LaunchOverrides::default(),
         );
         assert_eq!(pass5a_count_fit(&legacy_args), 0, "an unsupported fit flag is never invented");
+    }
+
+    #[test]
+    fn zero_free_room_is_distinct_from_no_gpu() {
+        let model = pass5a_scan(8u64 << 30, true);
+        let build = |gpu_present: bool, total_mib: u64| {
+            let overrides = LaunchOverrides {
+                gpu_present: Some(gpu_present),
+                vram_total_mib: Some(total_mib),
+                ..LaunchOverrides::default()
+            };
+            llama_server_argv_with_overrides(
+                &overrides,
+                Path::new("model.gguf"),
+                31000,
+                FIXTURE,
+                Some(&model),
+                0,
+                32768,
+                8,
+                None,
+                None,
+                0,
+                16u64 << 30,
+                32.0,
+                20.0,
+                0,
+            )
+        };
+        let no_gpu = build(false, 0);
+        let present_zero_free = build(true, 16_384);
+        let has_override = |plan: &super::LlamaPlan| {
+            plan.args.iter().any(|arg| matches!(arg.as_str(), "-ot" | "--override-tensor"))
+        };
+        assert!(!has_override(&no_gpu), "no adapter stays a CPU plan");
+        assert!(has_override(&present_zero_free), "a present adapter with zero room is over-VRAM");
     }
 
     #[test]
@@ -1573,6 +1620,7 @@ mod fixture_tests {
             Some(&model),
             false,
             0,
+            false,
             model.total_bytes,
             16u64 << 30,
             &LaunchOverrides::default(),
@@ -1588,6 +1636,7 @@ mod fixture_tests {
             Some(&model),
             false,
             0,
+            false,
             model.total_bytes,
             16u64 << 30,
             &LaunchOverrides::default(),
@@ -1633,7 +1682,7 @@ mod fixture_tests {
         let mut notes = Vec::new();
         super::offload::offload_block(
             &mut args, &mut notes, "-ngl N\n-lm MODE\n--ctx-checkpoints N\n--checkpoint-every-n-tokens N\n",
-            Some(&model), false, 0, model.total_bytes, 16u64 << 30, &LaunchOverrides::default(),
+            Some(&model), false, 0, false, model.total_bytes, 16u64 << 30, &LaunchOverrides::default(),
         );
         assert!(args.windows(2).any(|pair| pair[0] == "-lm" && pair[1] == "none"), "short-only load mode uses -lm");
         assert!(!args.iter().any(|arg| matches!(arg.as_str(), "--load-mode" | "--mmap" | "--mlock" | "--no-mmap")));
@@ -1644,7 +1693,7 @@ mod fixture_tests {
         let mut hybrid_notes = Vec::new();
         super::offload::offload_block(
             &mut hybrid_args, &mut hybrid_notes, "-ngl N\n--ctx-checkpoints N\n--checkpoint-every-n-tokens N\n",
-            Some(&hybrid), false, 0, hybrid.total_bytes, 16u64 << 30, &LaunchOverrides::default(),
+            Some(&hybrid), false, 0, false, hybrid.total_bytes, 16u64 << 30, &LaunchOverrides::default(),
         );
         assert!(hybrid_args.windows(2).any(|pair| pair[0] == "--checkpoint-every-n-tokens" && pair[1] == "768"));
     }

@@ -202,14 +202,10 @@ import { placeTimeField, adoptTimeFormat } from './modals.js';
         paintAttachments();
       });
     }, true);
-    // Task 4.2, Block 2: the canonical watchdog, now a parameter and a proportionate response. The
-    // hardcoded eight seconds misfired on healthy cold prefills of a large model - a 35B MoE can
-    // prefill for longer than eight seconds before its first token - and its old response stopped
-    // the WHOLE engine (releasing the weights) for what is usually one stuck turn. The watch now
-    // reads the person's own `stallTimeoutS` (seconds, 0 = off; the settings pane offers 30-600),
-    // and on expiry it cuts the turn through `/api/chat/stop` - the engine abort and the stream
-    // epoch - leaving the engine up for the next ask. Every frame type re-arms it, so a long
-    // reasoning phase or a prefill heartbeat counts as progress, not silence.
+    // The canonical watchdog reads `responseTimeoutSec` for the initial wait and
+    // `streamIdleTimeoutSec` for gaps after content starts. Both are seconds, and 0 disables that
+    // wall-clock budget. On expiry it cuts the turn through `/api/chat/stop`, leaving the engine up.
+    // Every frame type re-arms the applicable watch, so prefill heartbeats count as progress.
     document.addEventListener('click', (event) => {
       /* The Send tile lives in the composer's RIGHT capsule in this build, not in the left tool bar
          the old selector named - so the watch arms on the tile's own `st-send` class wherever it
@@ -228,8 +224,9 @@ import { placeTimeField, adoptTimeFormat } from './modals.js';
       document.documentElement.dataset.unstrataTimeout = 'false';
       clearTimeout(sendWatch);
       setSendWatch(0);
-      const stallSeconds = Math.max(0, Number(uiPref('stallTimeoutS', 60)) || 0);
-      if (stallSeconds <= 0) { setStallWatchApi(null); return; }
+      const responseSeconds = Math.max(0, Number(uiPref('responseTimeoutSec', 300)) || 0);
+      const idleSeconds = Math.max(0, Number(uiPref('streamIdleTimeoutSec', 120)) || 0);
+      if (responseSeconds <= 0 && idleSeconds <= 0) { setStallWatchApi(null); return; }
       /* The two-phase watch (./src/stall-watch.js): phase 1 cuts a turn that NEVER produced a frame;
          phase 2 re-arms on every frame and cuts a turn whose stream went silent MID-generation. The
          first frame no longer disarms the watch for the whole turn - that was the shape that let a
@@ -237,6 +234,7 @@ import { placeTimeField, adoptTimeFormat } from './modals.js';
          cold prefill is never falsely cut. */
       const cutTurn = (phase) => {
         setSendWatch(0);
+        const seconds = phase === 'stall' ? idleSeconds : responseSeconds;
         // The turn is cut, not the engine: the host aborts the engine request and raises the stream
         // epoch, so only this live stream dies and the weights stay resident.
         void api.post('/api/chat/stop', {}).then((answer) => {
@@ -253,13 +251,14 @@ import { placeTimeField, adoptTimeFormat } from './modals.js';
         // sheets read, so the watch never reaches into another tree to hide a node.
         document.documentElement.dataset.unstrataTimeout = 'true';
         const words = phase === 'stall'
-          ? `The stream stayed silent for ${stallSeconds} s mid-answer, so this turn was cut. The engine is still up - ask again, or raise the stall timeout in settings.`
-          : `The engine stayed silent for ${stallSeconds} s, so this turn was cut. The engine is still up - ask again, or raise the stall timeout in settings.`;
+          ? `The stream stayed silent for ${seconds} s mid-answer, so this turn was cut. The engine is still up - ask again, or raise the response or idle timeout in settings.`
+          : `The engine stayed silent for ${seconds} s, so this turn was cut. The engine is still up - ask again, or raise the response or idle timeout in settings.`;
         flashComposerNote(words);
         paintStatus();
       };
       const watch = createStallWatch({
-        seconds: stallSeconds,
+        coldSeconds: responseSeconds,
+        gapSeconds: idleSeconds,
         setTimer: (fn, ms) => setTimeout(fn, ms),
         clearTimer: (id) => clearTimeout(id),
         onFire: cutTurn,

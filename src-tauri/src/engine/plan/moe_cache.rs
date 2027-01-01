@@ -17,10 +17,28 @@ use crate::engine::ModelScan;
 /// 1859-6187 MiB corridor; below this a tiny LRU thrashes over PCIe and drops decode below
 /// --moe-cache-mib 0).
 pub const MOE_CACHE_MIN_HEADROOM_MIB: u64 = 3072;
+pub const MOE_CACHE_MIN_HEADROOM_8GB_MIB: u64 = 1280;
+pub const MOE_CACHE_6GB_TIER_MIN_MIB: u64 = 5632;
+pub const MOE_CACHE_8GB_TIER_MAX_MIB: u64 = 8448;
 
-/// Splits GPU expert coverage: <30% -> 0.85, >=30% -> 0.70, unknown -> 0.0 (b13727 Step 26/27).
+/// Reported 6-8 GB cards get the smaller floor within a tolerance band; other sizes stay conservative.
+pub fn moe_cache_min_headroom_mib(total_vram_mib: u64) -> u64 {
+    if (MOE_CACHE_6GB_TIER_MIN_MIB..=MOE_CACHE_8GB_TIER_MAX_MIB).contains(&total_vram_mib) {
+        MOE_CACHE_MIN_HEADROOM_8GB_MIB
+    } else {
+        MOE_CACHE_MIN_HEADROOM_MIB
+    }
+}
+
+/// High-coverage CPU sharing is an MTP-only tuning. Non-MTP high coverage stays at zero.
 pub const MOE_CACHE_LOW_COVERAGE_RATIO: f64 = 0.30;
-pub fn auto_moe_cache_cpu_share(_mtp_active: bool, expert_vram_coverage: Option<f64>) -> &'static str { match expert_vram_coverage { Some(cov) if cov < MOE_CACHE_LOW_COVERAGE_RATIO => "0.85", Some(_) => "0.70", None => "0.0" } }
+pub fn auto_moe_cache_cpu_share(mtp_active: bool, expert_vram_coverage: Option<f64>) -> &'static str {
+    match expert_vram_coverage {
+        Some(cov) if cov < MOE_CACHE_LOW_COVERAGE_RATIO => "0.85",
+        Some(cov) if cov >= MOE_CACHE_LOW_COVERAGE_RATIO && mtp_active => "0.70",
+        Some(_) | None => "0.0",
+    }
+}
 
 pub fn expert_cache_flags(
     args: &mut Vec<String>,
@@ -29,26 +47,28 @@ pub fn expert_cache_flags(
     scan: Option<&ModelScan>,
     over_vram: bool,
     vram_room_mib: u64,
+    total_vram_mib: u64,
     mtp_active: bool,
     expert_vram_coverage: Option<f64>,
     overrides: &LaunchOverrides,
 ) {
     let auto = scan.is_some_and(|s| s.has_experts && over_vram);
+    let min_headroom = moe_cache_min_headroom_mib(total_vram_mib);
     match overrides.moe_cache_mib {
         Some(v) => push_gated(args, notes, help, "--moe-cache-mib", Some(v.to_string())),
         None => {
             if auto {
-                if vram_room_mib < MOE_CACHE_MIN_HEADROOM_MIB {
+                if vram_room_mib < min_headroom {
                     push_gated(args, notes, help, "--moe-cache-mib", Some(String::from("0")));
                     notes.push(format!(
-                        "auto MoE cache disabled (--moe-cache-mib 0): estimated post-KV/compute VRAM headroom ({vram_room_mib} MiB) is below the {MOE_CACHE_MIN_HEADROOM_MIB} MiB thrashing floor"
+                        "auto MoE cache disabled (--moe-cache-mib 0): estimated post-KV/compute VRAM headroom ({vram_room_mib} MiB) is below the {min_headroom} MiB thrashing floor"
                     ));
                 } else if super::moe_plan::help_supports(help.to_string(), "--moe-cache-fit".to_string()) {
                     // Pass 8C: prefer upstream --moe-cache-fit when the binary declares it so the
                     // engine sizes the expert cache from live free VRAM instead of capping at 8 GiB.
                     push_gated(args, notes, help, "--moe-cache-fit", None);
                     notes.push(format!(
-                        "auto MoE cache uses --moe-cache-fit: estimated post-KV/compute VRAM headroom ({vram_room_mib} MiB) clears the {MOE_CACHE_MIN_HEADROOM_MIB} MiB floor"
+                        "auto MoE cache uses --moe-cache-fit: estimated post-KV/compute VRAM headroom ({vram_room_mib} MiB) clears the {min_headroom} MiB floor"
                     ));
                 } else {
                     let cache_mib = (vram_room_mib / 2).clamp(512, 8192);
@@ -64,7 +84,7 @@ pub fn expert_cache_flags(
             if auto {
                 let cache_enabled = overrides
                     .moe_cache_mib
-                    .map_or(vram_room_mib >= MOE_CACHE_MIN_HEADROOM_MIB, |v| v > 0);
+                    .map_or(vram_room_mib >= min_headroom, |v| v > 0);
                 let share = if cache_enabled {
                     auto_moe_cache_cpu_share(mtp_active, expert_vram_coverage)
                 } else {
@@ -82,5 +102,59 @@ pub fn expert_cache_flags(
                 }
             }
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_coverage_share_requires_mtp() {
+        assert_eq!(auto_moe_cache_cpu_share(true, Some(0.42)), "0.70");
+        assert_eq!(auto_moe_cache_cpu_share(false, Some(0.42)), "0.0");
+        assert_eq!(auto_moe_cache_cpu_share(true, Some(0.30)), "0.70");
+        assert_eq!(auto_moe_cache_cpu_share(false, Some(0.30)), "0.0");
+        assert_eq!(auto_moe_cache_cpu_share(false, Some(0.24)), "0.85");
+        assert_eq!(auto_moe_cache_cpu_share(false, None), "0.0");
+    }
+
+    #[test]
+    fn vram_tier_tolerance_boundaries() {
+        assert_eq!(moe_cache_min_headroom_mib(4096), 3072);
+        assert_eq!(moe_cache_min_headroom_mib(5631), 3072);
+        assert_eq!(moe_cache_min_headroom_mib(5632), 1280);
+        assert_eq!(moe_cache_min_headroom_mib(5950), 1280);
+        assert_eq!(moe_cache_min_headroom_mib(6144), 1280);
+        assert_eq!(moe_cache_min_headroom_mib(8192), 1280);
+        assert_eq!(moe_cache_min_headroom_mib(8448), 1280);
+        assert_eq!(moe_cache_min_headroom_mib(8449), 3072);
+        assert_eq!(moe_cache_min_headroom_mib(10240), 3072);
+        assert_eq!(moe_cache_min_headroom_mib(12288), 3072);
+        assert_eq!(moe_cache_min_headroom_mib(16384), 3072);
+        assert_eq!(moe_cache_min_headroom_mib(0), 3072);
+
+        let scan = crate::engine::ModelScan {
+            has_experts: true,
+            ..Default::default()
+        };
+        let overrides = LaunchOverrides::default();
+        let help = "--moe-cache-fit\n--moe-cache-mib N\n--moe-cache-cpu-share F\n";
+        let mut args = Vec::new();
+        let mut notes = Vec::new();
+        expert_cache_flags(
+            &mut args,
+            &mut notes,
+            help,
+            Some(&scan),
+            true,
+            1600,
+            8 * 1024,
+            false,
+            Some(0.42),
+            &overrides,
+        );
+        assert!(args.iter().any(|arg| arg == "--moe-cache-fit"));
+        assert!(!args.iter().any(|arg| arg == "0"));
+        assert!(args.windows(2).any(|pair| pair[0] == "--moe-cache-cpu-share" && pair[1] == "0.0"));
     }
 }

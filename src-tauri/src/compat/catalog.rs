@@ -234,7 +234,15 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        // The declared root itself may be a junction; only entries below it are inspected here.
+        if meta.file_type().is_symlink() || crate::win::is_reparse_point(&path) {
+            continue;
+        }
+        if meta.is_dir() {
             walk(&path, depth + 1, out);
         } else if path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase().ends_with(".gguf") {
             out.push(path);
@@ -444,16 +452,52 @@ fn shard_position(file_name: &str) -> Option<(String, u64, u64)> {
 }
 
 pub fn scan_models(exe_dir: &Path, data_dir: &Path) -> Vec<Model> {
+    let declared_roots = models_roots(exe_dir, data_dir);
+    let validation_roots = engine::confined_model_roots(exe_dir, data_dir, &declared_roots);
+    scan_models_with_validator(exe_dir, data_dir, |candidate| {
+        engine::confined_model_candidate(&validation_roots, data_dir, candidate)
+    })
+}
+
+pub(crate) fn scan_models_with_validator<F>(exe_dir: &Path, data_dir: &Path, mut validate: F) -> Vec<Model>
+where
+    F: FnMut(&Path) -> Option<PathBuf>,
+{
+    let declared_roots = models_roots(exe_dir, data_dir);
     let mut files: Vec<PathBuf> = Vec::new();
-    for root in models_roots(exe_dir, data_dir) {
-        walk(&root, 0, &mut files);
+    for root in &declared_roots {
+        walk(root, 0, &mut files);
     }
     // A vision pair is not a chat model. Its two halves live under data/models/vision/<slug>/ and the
     // bridge owns that folder as one bound pair; listing the halves here would offer a person a
     // projector as if it were a model they could load.
     let vision_root = data_dir.join("models").join("vision");
-    files.retain(|found| !found.starts_with(&vision_root));
+    files.retain(|found| !crate::path_gate::paths_contained(&vision_root, found));
     files.sort();
+    // Validate each complete group before it can influence the catalog. A failed group is omitted,
+    // never partially listed or replaced by a single-file fallback.
+    let mut bytes_by_path = std::collections::HashMap::new();
+    files.retain(|path| {
+        let Some(parts) = engine::gguf::shard_group_with_validator(path, &mut validate) else {
+            return false;
+        };
+        let mut bytes = 0u64;
+        for part in parts {
+            let meta = match std::fs::symlink_metadata(&part) {
+                Ok(meta) => meta,
+                Err(_) => return false,
+            };
+            if !meta.is_file() || super::path_is_reparse(&part, &meta) {
+                return false;
+            }
+            bytes = match bytes.checked_add(meta.len()) {
+                Some(total) => total,
+                None => return false,
+            };
+        }
+        bytes_by_path.insert(path.clone(), bytes);
+        true
+    });
     // A split pack (`*-00001-of-0000N.gguf` ..) is ONE logical model: the leading shard stands for
     // the whole set and the secondary shards are hidden from the catalog and the dropdown. The
     // key of a group is the folder plus the prefix plus the declared total, so two different packs
@@ -491,11 +535,7 @@ pub fn scan_models(exe_dir: &Path, data_dir: &Path) -> Vec<Model> {
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string();
         // A split pack prices across its WHOLE set: the row's bytes are the sum of every part on
         // disk, not the one part this entry names.
-        let bytes: u64 = engine::shard_group(&path)
-            .iter()
-            .filter_map(|part| std::fs::metadata(part).ok())
-            .map(|m| m.len())
-            .sum();
+        let bytes: u64 = bytes_by_path.get(&path).copied().unwrap_or(0);
         let projector = stem.to_lowercase().starts_with("mmproj");
         let family = family_of(&stem);
         let quant = quant_of(&stem);
@@ -532,11 +572,17 @@ pub fn display_path(exe_dir: &Path, path: &str) -> String {
 /// resolved against this release's own scan, and a file that is not on disk is refused by name.
 pub fn resolve_weights(exe_dir: &Path, data_dir: &Path, requested: &str) -> Option<String> {
     let trimmed = requested.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || crate::path_gate::validate_shape(trimmed).is_err() {
         return None;
     }
-    if Path::new(trimmed).is_file() {
-        return Some(String::from(trimmed));
+    let requested_path = Path::new(trimmed);
+    // Absolute external files remain the picker's documented exception. Relative paths must never
+    // be probed against the process CWD; they are anchored and gated below.
+    if requested_path.is_absolute() {
+        if super::confined_model_parts(exe_dir, data_dir, requested_path).is_some() {
+            return Some(String::from(trimmed));
+        }
+        return None;
     }
     let models = scan_models(exe_dir, data_dir);
     if let Some(found) = models.iter().find(|m| m.id == trimmed || m.name == trimmed) {
@@ -554,8 +600,17 @@ pub fn resolve_weights(exe_dir: &Path, data_dir: &Path, requested: &str) -> Opti
         },
     };
     let candidate = exe_dir.join(stripped);
-    if candidate.is_file() {
-        return Some(candidate.display().to_string());
+    let raw = candidate.to_string_lossy();
+    let mut roots = models_roots(exe_dir, data_dir);
+    roots.push(exe_dir.join("models"));
+    roots.push(data_dir.join("models"));
+    for root in roots {
+        let gate = crate::path_gate::PathGate::new(&root, crate::path_gate::Scope::Model).with_data_dir(data_dir);
+        if let Ok(resolved) = gate.resolve(raw.as_ref(), crate::path_gate::AccessMode::Read) {
+            if resolved.is_file() {
+                return Some(candidate.display().to_string());
+            }
+        }
     }
     None
 }
@@ -614,7 +669,7 @@ pub fn catalog(state: &AppState) -> Value {
     let models = scan_models(&state.exe_dir, &state.data_dir);
     let up = engine_up(state);
     let raising = matches!(status_of(state).phase, "Loading" | "Starting");
-    let loaded = loaded_model(&state.data_dir).filter(|_| up || raising);
+    let loaded = loaded_model(&state.exe_dir, &state.data_dir).filter(|_| up || raising);
     let ceiling = context_max(state);
     let ram_total = hardware_bundle(state)["memory"]["totalGb"].as_f64().unwrap_or(0.0);
     // Read once for the whole ladder: every row of one screen shares this window's KV choice.
@@ -637,7 +692,7 @@ pub fn catalog(state: &AppState) -> Value {
             "bytes": m.bytes,
             "diskGb": (m.bytes as f64 / (1024.0 * 1024.0 * 1024.0)).round(),
             "downloadGb": (m.bytes as f64 / (1024.0 * 1024.0 * 1024.0)).round(),
-            "ramNeededGb": round1(engine::weights_gib(m.path.as_str())),
+            "ramNeededGb": round1(m.bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
             "contextMax": ceiling,
             "kv": kv_choice.clone(),
             "repo": repo_source(m),
@@ -656,7 +711,7 @@ pub fn catalog(state: &AppState) -> Value {
         // that happens, so the path is named here and measured once below.
         let candidate = state.exe_dir.join("models").join(format!("{name}.gguf"));
         let candidate_name = candidate.display().to_string();
-        let measured_gib = engine::weights_gib(&candidate_name);
+        let measured_gib = super::confined_weights_gib(&state.exe_dir, &state.data_dir, &candidate_name);
         profiles.push(serde_json::json!({
             "id": name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' { c } else { '-' }).collect::<String>(),
             "name": String::from(*name),
@@ -800,12 +855,25 @@ pub fn downloads(state: &AppState) -> Vec<Value> {
 
 /// The model catalog the Models screen draws: one variant per GGUF file, each with its own
 /// Load action. Projector files are listed beside the catalog, never as a loadable version.
+fn scan_catalog_row(
+    path: &Path,
+    roots: &[PathBuf],
+    data_dir: &Path,
+) -> Result<Option<engine::ModelScan>, String> {
+    let mut validate = |candidate: &Path| engine::confined_model_candidate(roots, data_dir, candidate);
+    let scan = engine::gguf::scan_model_with_validator(path, &mut validate);
+    if scan.is_none() && engine::gguf::shard_group_with_validator(path, &mut validate).is_none() {
+        return Err(String::from("catalog shard group failed confinement validation"));
+    }
+    Ok(scan)
+}
+
 pub fn library(state: &AppState) -> Value {
     let models = scan_models(&state.exe_dir, &state.data_dir);
     // Stage 3B: the projectors beside the weights, gathered once so each row can name its own
     // auto-detected mmproj without a second walk of the tree.
     let projector_models: Vec<Model> = models.iter().filter(|m| m.projector).cloned().collect();
-    let loaded = loaded_model(&state.data_dir);
+    let loaded = loaded_model(&state.exe_dir, &state.data_dir);
     let root = models_roots(&state.exe_dir, &state.data_dir).first().cloned().unwrap_or(state.exe_dir.clone());
     let (free_gb, total_gb) = hardware::disk_gb(&root);
     let ceiling = context_max(state);
@@ -831,12 +899,23 @@ pub fn library(state: &AppState) -> Value {
     } else {
         "downloaded"
     };
+    let validation_roots = engine::confined_model_roots(
+        &state.exe_dir,
+        &state.data_dir,
+        &models_roots(&state.exe_dir, &state.data_dir),
+    );
     let variants: Vec<Value> = models
         .iter()
         .filter(|m| !m.projector)
-        .map(|m| {
-            // The footprint of this file, measured once and reused by both figures below.
-            let row_gib = engine::weights_gib(m.path.as_str());
+        .filter_map(|m| {
+            let path = Path::new(m.path.as_str());
+            let scan = match scan_catalog_row(path, &validation_roots, &state.data_dir) {
+                Ok(scan) => scan,
+                Err(_) => return None,
+            };
+            // One confined header scan supplies both the architecture facts and the byte total.
+            let row_gib = scan.as_ref().map(|scan| scan.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+                .unwrap_or_else(|| m.bytes as f64 / (1024.0 * 1024.0 * 1024.0));
             // Stage 3B: the three facts the row now names beside quant and size. The architecture
             // is read from the file's own header when one can be read; a file that will not parse
             // simply shows no architecture rather than a guessed one. The parameter figure is the
@@ -847,7 +926,6 @@ pub fn library(state: &AppState) -> Value {
             // longer reads "(unknown)" in the dropdown when its own header can answer: the
             // dominant tensor type carries the real quantisation name. The estimate prices from
             // the header's name too, so the row never invents one it cannot name.
-            let scan = engine::scan_model(Path::new(m.path.as_str()));
             let arch = scan.as_ref().map(|s| s.arch.clone()).filter(|a| !a.is_empty());
             // The PLE verdict before the click: a weights file that declares per-layer embeddings in
             // its metadata but carries no per_layer_token_embd tensor is an incomplete or mis-merged
@@ -862,7 +940,7 @@ pub fn library(state: &AppState) -> Value {
             };
             let params_bn = if m.bytes > 0 { Some(est_params_billion(quant_label.as_str(), m.bytes)) } else { None };
             let mmproj = mmproj_for(m, &projector_models);
-            serde_json::json!({
+            Some(serde_json::json!({
                 "id": String::from(m.id.as_str()),
                 "name": String::from(m.name.as_str()),
                 "family": String::from(m.family.as_str()),
@@ -899,7 +977,7 @@ pub fn library(state: &AppState) -> Value {
                 "repo": repo_source(m),
                 "progress": null,
                 "error": null,
-            })
+            }))
         })
         .collect();
     let loaded_id = variants
@@ -918,7 +996,11 @@ pub fn library(state: &AppState) -> Value {
         "current": loaded_id,
         // No phantom gigabytes: memory in use by a model is zero until the engine is actually up.
         "status": if up { "Loaded" } else if raising { "Loading weights..." } else { "No model loaded" },
-        "modelMemoryGb": if up || raising { round1(engine::weights_gib(loaded_here.as_deref().unwrap_or(""))) } else { 0.0 },
+        "modelMemoryGb": if up || raising {
+            round1(super::confined_weights_gib(&state.exe_dir, &state.data_dir, loaded_here.as_deref().unwrap_or("")))
+        } else {
+            0.0
+        },
         "enginePortOpen": up,
         "disk": {
             "usedGb": (total_gb - free_gb).max(0.0).round(),
@@ -1166,19 +1248,19 @@ mod ladder {
         let port = super::super::engine::engine_port();
         let sidecar = sidecar_dir.join(format!("engine-{port}.json"));
         write(&sidecar, r#"{"sidecar":{"model":"C:\\nope\\ghost-pack.gguf"}}"#).expect("sidecar");
-        assert!(super::super::loaded_model(&exe.join("data")).is_none(), "a ghost file is not a loaded model");
+        assert!(super::super::loaded_model(&exe, &exe.join("data")).is_none(), "a ghost file is not a loaded model");
         // A real file on disk is the loaded model, and the mock's self-name passes through.
         let real = exe.join("real.gguf");
         write(&real, "weights").expect("weights");
         let escaped = real.display().to_string().replace('\\', "\\\\");
         write(&sidecar, format!("{{\"sidecar\":{{\"model\":\"{escaped}\"}}}}")).expect("real sidecar");
         assert_eq!(
-            super::super::loaded_model(&exe.join("data")).as_deref(),
+            super::super::loaded_model(&exe, &exe.join("data")).as_deref(),
             Some(real.display().to_string().as_str()),
             "a file on disk is the loaded model"
         );
         write(&sidecar, r#"{"sidecar":{"model":"mock"}}"#).expect("mock sidecar");
-        assert_eq!(super::super::loaded_model(&exe.join("data")).as_deref(), Some("mock"), "the mock names itself");
+        assert_eq!(super::super::loaded_model(&exe, &exe.join("data")).as_deref(), Some("mock"), "the mock names itself");
         let _ = remove_dir_all(&dir);
     }
 }

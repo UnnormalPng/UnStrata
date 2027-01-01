@@ -68,7 +68,10 @@ pub fn fix_note(language: &str, code: &str, stderr: &str, exit_code: i32) -> Str
 
 /// One run of one snippet. The runner is resolved from the language, the folder is this app's own, and a
 /// snippet that outlives the ceiling is cut rather than waited on.
-pub async fn run_snippet(dir: &Path, language: &str, code: &str) -> Result<Value, String> {
+pub async fn run_snippet(state: &AppState, dir: &Path, language: &str, code: &str) -> Result<Value, String> {
+    if crate::api::tools::plan_mode_active(state) {
+        return Err(String::from("plan mode is read-only: sandbox execution refused"));
+    }
     let Some((runner, file)) = runner_of(language) else {
         return Err(format!("this app runs snippets in js and ps1 only; \"{language}\" is not one of them"));
     };
@@ -135,6 +138,9 @@ pub async fn run_snippet(dir: &Path, language: &str, code: &str) -> Result<Value
 
 /// `POST /api/roles/run` - run a snippet, and if it fails, let the coder fix it and run it again.
 pub async fn run(state: &AppState, body: Bytes) -> Result<Value, String> {
+    if crate::api::tools::plan_mode_active(state) {
+        return Err(String::from("plan mode is read-only: sandbox execution refused"));
+    }
     let parsed: Value = serde_json::from_slice(&body).map_err(|_| "a run ask needs a JSON body".to_string())?;
     let language = parsed.get("language").and_then(Value::as_str).unwrap_or("");
     let code = parsed.get("code").and_then(Value::as_str).unwrap_or("");
@@ -146,7 +152,7 @@ pub async fn run(state: &AppState, body: Bytes) -> Result<Value, String> {
     let mut current = code.to_string();
     loop {
         rounds += 1;
-        let answer = run_snippet(&dir, language, &current).await?;
+        let answer = run_snippet(state, &dir, language, &current).await?;
         if answer["ok"].as_bool().unwrap_or(false) {
             return Ok(serde_json::json!({ "ok": true, "rounds": rounds, "answer": answer }));
         }
@@ -169,6 +175,12 @@ pub async fn run(state: &AppState, body: Bytes) -> Result<Value, String> {
 
 /// The door answer: a run that failed is a refusal with the failure named, never a 200 with a broken run.
 pub async fn door(state: &AppState, body: Bytes) -> (Value, StatusCode) {
+    if crate::api::tools::plan_mode_active(state) {
+        return (
+            crate::api::tools::plan_mode_refusal_value("/api/roles/run"),
+            StatusCode::FORBIDDEN,
+        );
+    }
     match run(state, body).await {
         Ok(answer) => {
             let status = if answer["ok"].as_bool().unwrap_or(false) { StatusCode::OK } else { StatusCode::BAD_REQUEST };

@@ -1158,32 +1158,49 @@ function buildSettingsWhileWriting(section) {
   });
   row.append(select);
   facts.append(row);
-  /* Block 2: the response / stall timeout. The watch that used to fire at a hardcoded eight seconds
-     misread a healthy cold prefill of a large model as a stall. This is the person's own number, in
-     seconds: 30 to 600 is the sane band, and 0 turns the watch off entirely. It rides the same host
-     preference file as every other choice, so a restart prices the same answer. */
-  const stallRow = el('div', 'readers-row');
-  const stallText = el('div', 'perm-row__text');
-  stallText.append(
-    el('div', 'perm-row__label', { text: 'Response / stall timeout' }),
-    el('div', 'perm-row__desc xs muted', { text: 'Seconds of silence before a turn is cut; 0 turns the watch off.' }),
+  const addTimeoutRow = (label, description, key, fallback) => {
+    const row = el('div', 'readers-row');
+    const text = el('div', 'perm-row__text');
+    text.append(
+      el('div', 'perm-row__label', { text: label }),
+      el('div', 'perm-row__desc xs muted', { text: description }),
+    );
+    const input = el('input', 'readers-select', {
+      type: 'number', min: '0', max: '3600', step: '5',
+      'aria-label': `${label} in seconds`,
+    });
+    const stored = num(uiPref(key, fallback), fallback);
+    const valid = Number.isInteger(stored) && (stored === 0 || (stored >= 5 && stored <= 3600));
+    let current = valid ? stored : fallback;
+    input.value = String(current);
+    input.addEventListener('change', () => {
+      const value = Number(input.value);
+      if (!Number.isInteger(value) || !(value === 0 || (value >= 5 && value <= 3600))) {
+        input.value = String(current);
+        return;
+      }
+      current = value;
+      input.value = String(value);
+      void writeUiPref(key, value);
+    });
+    row.append(text);
+    row.append(input);
+    facts.append(row);
+  };
+  addTimeoutRow(
+    'Agent Response Timeout',
+    'Upstream headers and buffered replies in seconds; 0 = off.',
+    'responseTimeoutSec',
+    300,
   );
-  stallRow.append(stallText);
-  const stallInput = el('input', 'readers-select', {
-    type: 'number', min: '0', max: '600', step: '5',
-    'aria-label': 'Response / stall timeout in seconds',
-  });
-  const storedStall = num(uiPref('stallTimeoutS', 60), 60);
-  stallInput.value = String(Math.max(0, Math.min(600, Math.round(storedStall))));
-  stallInput.addEventListener('change', () => {
-    const v = Math.max(0, Math.min(600, Math.round(num(stallInput.value, 60))));
-    stallInput.value = String(v);
-    void writeUiPref('stallTimeoutS', v);
-  });
-  stallRow.append(stallInput);
-  facts.append(stallRow);
+  addTimeoutRow(
+    'Stream Idle Timeout',
+    'Per-chunk silence after streaming starts in seconds; 0 = off.',
+    'streamIdleTimeoutSec',
+    120,
+  );
   card.querySelector('.settings-note').textContent =
-    'What a sent message does while an answer is still streaming: wait blocks it until the turn ends, after queues it and sends it when the turn completes, live interrupts the stream and sends immediately. The stall timeout cuts a turn the engine stays silent through for that many seconds; 0 turns the watch off.';
+    'What a sent message does while an answer is still streaming: wait blocks it until the turn ends, after queues it and sends it when the turn completes, live interrupts the stream and sends immediately. Agent Response Timeout covers upstream headers and buffered replies; Stream Idle Timeout covers silence after streaming starts. 0 turns either wall-clock budget off.';
   section.append(card);
 }
 
@@ -1606,21 +1623,32 @@ function modularRow(tool) {
       showRunResult(row, { ok: false, error: 'the arguments must be one JSON object' });
       return;
     }
+    const wasGranted = tool.chat_granted === true;
     go.disabled = true;
     go.textContent = 'Running...';
-    /* The approval rides because this person pressed this button, for this call. It is the only place
-       outside the chat grant that this window claims an approval, and the host is what refuses a call
-       that claims one it was never given. */
-    const body = { id, args, approval: true };
-    let answer = null;
     try {
-      answer = obj(await api.post(MODULAR_ROUTES.run, body));
+      if (tool.approval_required === true && !wasGranted) {
+        const granted = obj(await api.post(MODULAR_ROUTES.grant, { id, allowed: true }));
+        if (!granted || granted.ok !== true) {
+          showRunResult(row, { ok: false, error: granted?.error || 'the host refused this grant.' });
+          return;
+        }
+      }
+      const answer = obj(await api.post(MODULAR_ROUTES.run, { id, args }));
+      showRunResult(row, answer);
     } catch (err) {
-      answer = { ok: false, error: `the host did not answer: ${err && err.message ? err.message : err}` };
+      showRunResult(row, { ok: false, error: `the host did not answer: ${err && err.message ? err.message : err}` });
+    } finally {
+      if (tool.approval_required === true && !wasGranted) {
+        try {
+          await api.post(MODULAR_ROUTES.grant, { id, allowed: false });
+        } catch (_) {
+          // The run result is more useful than a cleanup failure.
+        }
+      }
+      go.disabled = false;
+      go.textContent = 'Test Run';
     }
-    go.disabled = false;
-    go.textContent = 'Test Run';
-    showRunResult(row, answer);
   });
   modularRows.set(id, row);
   stateModularRow(row, tool);

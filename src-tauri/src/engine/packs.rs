@@ -1713,10 +1713,14 @@ pub fn pack_view(data_dir: &Path) -> Value {
 
 pub fn profile_view(data_dir: &Path, exe_dir: &Path, model: &str) -> Value {
     let profile = profile_for_model(data_dir, model);
-    let path = crate::compat::resolve_weights(exe_dir, data_dir, model).unwrap_or_else(|| model.to_string());
-    let fallback = super::resolve_llama_server(exe_dir, data_dir, Some(Path::new(&path)));
+    let path = crate::compat::resolve_weights(exe_dir, data_dir, model);
+    let fallback = super::resolve_llama_server(exe_dir, data_dir, path.as_deref().map(Path::new));
     let bound = resolve_model_binary(data_dir, model, fallback);
     let capabilities = bound.as_ref().and_then(|exe| cached_capabilities_for_path(data_dir, exe));
+    let model_vision = match &path {
+        Some(path) => super::vision_file(path.as_str()).is_some(),
+        None => false,
+    };
     json!({
         "ok": true,
         "model": model,
@@ -1725,7 +1729,7 @@ pub fn profile_view(data_dir: &Path, exe_dir: &Path, model: &str) -> Value {
         "pinnedVersion": profile.get("pinned_version").and_then(Value::as_str).unwrap_or(""),
         "enginePath": bound.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
         "capabilities": capabilities,
-        "modelVision": super::vision_file(&path).is_some(),
+        "modelVision": model_vision,
         "visionSupported": capabilities.as_ref().is_some_and(|c| c.mmproj),
         "flashAttnSupported": capabilities.as_ref().is_some_and(|c| c.flash_attn),
         "mtpSupported": capabilities.as_ref().is_some_and(|c| c.mtp),

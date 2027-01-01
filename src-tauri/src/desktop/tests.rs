@@ -83,9 +83,41 @@ fn untrusted_text_read_in_a_turn_locks_the_acts_of_that_turn() {
     note_untrusted_ingestion(&state, "session-a", "turn-a", 2100u64);
     assert!(act_gate(&state, "session-a", "turn-a", 2200u64).is_some(), "a click after a fetched page cannot be attributed to the human");
     note_user_turn(&state, "session-a", "turn-a", "click the run button on the desktop", 3000u64);
-    assert!(act_gate(&state, "session-a", "turn-a", 3100u64).is_none(), "an ask that names desktop work opens the turn for acts");
+    assert!(act_gate(&state, "session-a", "turn-a", 3100u64).is_some(), "reusing a turn cannot erase the untrusted stamp");
+    note_user_turn(&state, "session-a", "turn-b", "click the run button on the desktop", 3000u64);
+    assert!(act_gate(&state, "session-a", "turn-b", 3100u64).is_none(), "a genuinely new turn has its own decision");
     assert!(act_gate(&state, "", "", 3200u64).is_some(), "an empty context fails closed");
     assert!(act_gate(&state, "session-a", "missing", 3200u64).is_some(), "a missing turn fails closed");
+}
+
+#[test]
+fn desktop_turn_expiry_prunes_and_bounds_entries() {
+    let _held = match TURN_TEST_LOCK.lock() { Ok(slot) => slot, Err(_) => return };
+    let state = crate::AppState::new(std::env::temp_dir(), std::env::temp_dir());
+    note_user_turn(&state, "old-session", "old-turn", "click the desktop", 1000u64);
+    let expired = std::time::Instant::now() + TURN_TTL + std::time::Duration::from_millis(1);
+    {
+        let mut turns = state.desktop_turns.lock().expect("turn map");
+        prune_turns_at(&mut turns, expired);
+    }
+    assert!(act_gate(&state, "old-session", "old-turn", 1000u64 + TURN_TTL_MS + 1).is_some());
+    assert_eq!(state.desktop_turns.lock().expect("turn map").len(), 0, "expired turns are pruned");
+    for index in 0..(TURN_MAP_CAP + 10) {
+        note_user_turn(&state, &format!("session-{index}"), "turn", "click the desktop", 2000u64 + index as u64);
+    }
+    assert_eq!(state.desktop_turns.lock().expect("turn map").len(), TURN_MAP_CAP, "unique caller IDs cannot grow the map");
+}
+
+#[test]
+fn desktop_confirmation_nonce_is_single_use() {
+    let _held = match TURN_TEST_LOCK.lock() { Ok(slot) => slot, Err(_) => return };
+    let state = crate::AppState::new(std::env::temp_dir(), std::env::temp_dir());
+    note_user_turn(&state, "session-a", "turn-a", "click the desktop", 1000u64);
+    let token = confirmation(&state, "session-a", "turn-a");
+    assert!(!token.is_empty());
+    assert!(destructive_gate(&state, "session-a", "turn-a", "Delete permanently", token.as_str()).is_none());
+    assert!(confirmation(&state, "session-a", "turn-a").is_empty(), "a consumed nonce is not offered again");
+    assert!(destructive_gate(&state, "session-a", "turn-a", "Delete permanently", token.as_str()).is_some(), "replaying a used nonce is refused");
 }
 
 #[test]

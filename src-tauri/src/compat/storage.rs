@@ -6,7 +6,6 @@
 use super::{ok, refused, scan_models, Reply};
 use crate::AppState;
 use serde_json::Value;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 // The seeker's session index lives in AppState, so its entry type is named here once.
 use crate::search_engine;
@@ -384,56 +383,20 @@ fn read_projects_doc(data_dir: &Path) -> (Vec<Value>, Vec<Value>) {
     (rows, folders)
 }
 
-/// The one way a file under `data` is written (spec v5.1, Block 1.2). The content goes into a temp
-/// file named `<target>.tmp.<pid>.<seq>` in the same folder, is flushed to the disk with
-/// `sync_all()`, and is then renamed over the target with the lock-retry policy of
-/// `session_keep::rename_over`. A crash or a power loss in the middle leaves the old file intact and
-/// a stray temp file behind; nothing ever reads a half-written config. The temp file is removed when
-/// any step fails, so a refused write leaves no residue.
+/// The one way a file under `data` is written (spec v5.1, Block 1.2). The content goes into a
+/// uniquely created temp file in the same folder, is flushed to the disk with `sync_all()`, and is
+/// then renamed over the target with the lock-retry policy of `session_keep::rename_over`. The temp
+/// file is removed when any step fails, so a refused write leaves no residue.
+pub fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<(), String> {
+    super::session_keep::write_atomic(path, content)
+}
+
 pub fn atomic_write_file(path: &Path, content: &str) -> Result<(), String> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let dir = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    std::fs::create_dir_all(dir).map_err(|err| format!("{}: the folder could not be created: {err}", path.display()))?;
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| String::from("file"));
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!("{name}.tmp.{}.{seq}", std::process::id()));
-    let mut file = match std::fs::File::create(&tmp) {
-        Ok(handle) => handle,
-        Err(err) => return Err(format!("{}: the temp file could not be created: {err}", path.display())),
-    };
-    if let Err(err) = file.write_all(content.as_bytes()) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("{}: the temp file could not be written: {err}", path.display()));
-    }
-    // sync_all is the point the write is durable: rename alone would let a crash drop the bytes.
-    if let Err(err) = file.sync_all() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("{}: the temp file could not be flushed to the disk: {err}", path.display()));
-    }
-    drop(file);
-    // AUDIT3-001: the rename carries the same lock-retry policy the session writer uses. Defender,
-    // the shell's preview pass or a thumbnail handler can hold the target for a few dozen
-    // milliseconds and answer `Access is denied (os error 5)` or `sharing violation (os error 32)`.
-    // A chat save rode that out; a prefs, theme, projects, tasks or engine-config save did not, so
-    // the same transient lock silently dropped the setting instead of trying again.
-    let (outcome, attempts) = super::session_keep::rename_over(&tmp, path);
-    match outcome {
-        Ok(()) => Ok(()),
-        Err(reason) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(format!("{}: the finished temp file could not be renamed over the target after {attempts} attempt(s): {reason}", path.display()))
-        }
-    }
+    atomic_write_bytes(path, content.as_bytes())
 }
 
 /// Stage 6 post-audit dig: the crash-remnant sweep. `atomic_write_file` lands its bytes in a sibling
-/// `{name}.tmp.{pid}.{seq}` and renames them over the target; a process ended between those two steps
+/// `{name}.tmp.{pid}.{timestamp}.{seq}` and renames them over the target; a process ended between those two steps
 /// leaves the temp behind as dead bytes nothing reads - the release carried one such remnant
 /// (`turn_versions.json.tmp.<pid>.<seq>`) until this sweep existed. The boot walk removes files whose
 /// name carries the writer's own stamp, two folders deep - the data root, the folders the writers sit
@@ -444,10 +407,18 @@ pub fn purge_stale_write_temps(data_dir: &Path) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut stack: Vec<(PathBuf, u8)> = vec![(data_dir.to_path_buf(), 0)];
     while let Some((dir, depth)) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else { continue };
+        if !meta.is_dir() || super::path_is_reparse(&dir, &meta) {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if super::path_is_reparse(&path, &meta) {
+                continue;
+            }
+            if meta.is_dir() {
                 if depth < 2 {
                     stack.push((path, depth + 1));
                 }
@@ -2389,24 +2360,54 @@ fn run_settings_path(state: &AppState) -> std::path::PathBuf {
     state.data_dir.join("run_settings.json")
 }
 
-/// The choices as the composer reads them. Only NotFound may produce an empty object. An I/O
-/// failure, malformed JSON or a non-object JSON value is an explicit error; no caller may turn a
-/// corrupt settings file into defaults and then patch it back over the original bytes.
-pub fn run_settings(state: &AppState) -> Result<Value, String> {
-    let path = run_settings_path(state);
-    let text = match std::fs::read_to_string(&path) {
+fn read_run_settings(path: &Path) -> Result<Value, String> {
+    let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Value::Object(serde_json::Map::new()));
         }
         Err(err) => return Err(format!("{}: {err}", path.display())),
     };
-    let parsed: Value = serde_json::from_str(&text)
+    // A single UTF-8 BOM is accepted; a second BOM remains malformed JSON and fails closed.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let parsed: Value = serde_json::from_str(text)
         .map_err(|err| format!("{}: malformed run settings: {err}", path.display()))?;
     if !parsed.is_object() {
         return Err(format!("{}: run settings must be a JSON object", path.display()));
     }
     Ok(parsed)
+}
+
+/// The choices as the composer reads them. Only NotFound may produce an empty object. An I/O
+/// failure, malformed JSON or a non-object JSON value is an explicit error; no caller may turn a
+/// corrupt settings file into defaults and then patch it back over the original bytes.
+pub fn run_settings(state: &AppState) -> Result<Value, String> {
+    read_run_settings(&run_settings_path(state))
+}
+
+/// Serializes the in-process mode check with every lazy run-settings write. External OS-process
+/// edits remain outside this lock; the atomic writer still protects the file from partial reads.
+static RUN_SETTINGS_MODE_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// The single fail-closed Plan Mode source of truth for API, engine and prompt callers.
+pub(crate) fn is_plan_mode_active(data_dir: &Path) -> bool {
+    match read_run_settings(&data_dir.join("run_settings.json")) {
+        Ok(settings) => settings
+            .get("mode")
+            .and_then(Value::as_str)
+            .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("plan")),
+        Err(_) => true,
+    }
+}
+
+/// Run a synchronous lazy writer only while Build Mode is still active. The read guard remains
+/// held for the whole closure, and poison recovery keeps a panicking writer from disabling the gate.
+pub(crate) fn with_build_mode_write_gate<T>(data_dir: &Path, f: impl FnOnce() -> T) -> Option<T> {
+    let _guard = RUN_SETTINGS_MODE_GATE.read().unwrap_or_else(|e| e.into_inner());
+    if is_plan_mode_active(data_dir) {
+        return None;
+    }
+    Some(f())
 }
 
 /// The load profile the engine launch must apply. The engine takes a folder rather than the whole
@@ -2421,7 +2422,8 @@ pub fn load_profile(data_dir: &std::path::Path) -> String {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return "max".to_string(),
         Err(_) => return "background".to_string(),
     };
-    let parsed: Value = match serde_json::from_str::<Value>(&text) {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let parsed: Value = match serde_json::from_str::<Value>(text) {
         Ok(parsed) if parsed.is_object() => parsed,
         _ => return "background".to_string(),
     };
@@ -2440,6 +2442,9 @@ pub(super) fn save_run_settings(body: &Value, state: &AppState) -> Reply {
     let Some(map) = body.as_object() else {
         return refused("the run write carried no settings object");
     };
+    // This is the sole run_settings.json writer. Keep the write guard over the synchronous
+    // read-modify-atomic-write; no network I/O or mode-gate reader is called while it is held.
+    let _mode_gate = RUN_SETTINGS_MODE_GATE.write().unwrap_or_else(|e| e.into_inner());
     // A mode-only or sampling-only write is a patch, not a replacement of the run record. Start with
     // the host's current record so sibling system and sampling choices survive every selector write.
     // Corrupt/unreadable settings are refused before the atomic writer can touch the original file.
@@ -2810,6 +2815,138 @@ mod run_settings_tests {
             }
             _ => panic!("run settings write answers with JSON"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn single_bom_run_settings_parse_and_save_without_a_bom() {
+        let dir = std::env::temp_dir().join(format!("unstrata-batch2b1b-bom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).expect("data folder");
+        let state = AppState::new(dir.clone(), dir.join("data"));
+        let path = dir.join("data").join("run_settings.json");
+        let mut plan = vec![0xEF, 0xBB, 0xBF];
+        plan.extend_from_slice(br#"{"mode":"plan","system":"keep"}"#);
+        std::fs::write(&path, plan).expect("BOM plan fixture");
+        assert!(super::is_plan_mode_active(&dir.join("data")));
+        assert_eq!(run_settings(&state).expect("single BOM")["system"].as_str(), Some("keep"));
+        match save_run_settings(&serde_json::json!({"temperature":0.2}), &state) {
+            Reply::Json(_, status) => assert_eq!(status, hyper::StatusCode::OK),
+            _ => panic!("run settings write answers with JSON"),
+        }
+        let saved = std::fs::read_to_string(&path).expect("saved settings");
+        assert!(!saved.starts_with('\u{feff}'));
+        let saved: serde_json::Value = serde_json::from_str(&saved).expect("clean saved JSON");
+        assert_eq!(saved["mode"].as_str(), Some("plan"));
+        assert_eq!(saved["system"].as_str(), Some("keep"));
+        assert_eq!(saved["temperature"].as_f64(), Some(0.2));
+
+        let mut manual = vec![0xEF, 0xBB, 0xBF];
+        manual.extend_from_slice(br#"{"mode":"manual","loadProfile":"background"}"#);
+        std::fs::write(&path, manual).expect("BOM manual fixture");
+        assert!(!super::is_plan_mode_active(&dir.join("data")));
+        assert_eq!(super::load_profile(&dir.join("data")), "background");
+
+        let mut double = vec![0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF];
+        double.extend_from_slice(br#"{"mode":"plan"}"#);
+        std::fs::write(&path, double).expect("double BOM fixture");
+        let before = std::fs::read(&path).expect("double BOM bytes");
+        assert!(run_settings(&state).is_err());
+        assert!(super::is_plan_mode_active(&dir.join("data")));
+        match save_run_settings(&serde_json::json!({"mode":"auto"}), &state) {
+            Reply::Json(_, status) => assert_eq!(status, hyper::StatusCode::BAD_REQUEST),
+            _ => panic!("run settings write answers with JSON"),
+        }
+        assert_eq!(std::fs::read(&path).expect("unchanged bytes"), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mode_write_gate_serializes_lazy_writers_and_suppresses_plan_writes() {
+        let dir = std::env::temp_dir().join(format!("unstrata-batch2b1c-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        let exe = dir.join("Release");
+        std::fs::create_dir_all(&data).expect("gate data folder");
+        let state = std::sync::Arc::new(AppState::new(exe.clone(), data.clone()));
+        let settings = data.join("run_settings.json");
+        std::fs::write(&settings, br#"{"mode":"auto"}"#).expect("Build settings");
+        let config = data.join("engine_config.json");
+        std::fs::write(&config, serde_json::json!({
+            "engineMode": "embedded",
+            "model_path": data.join("missing.gguf").display().to_string(),
+            "args": []
+        }).to_string()).expect("ghost config");
+        let directive = data.join(crate::api::prompt::SYSTEM_DIRECTIVE_FILE);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut handles = Vec::new();
+        {
+            let state = state.clone();
+            let tx = tx.clone();
+            handles.push(std::thread::spawn(move || {
+                let _ = save_run_settings(&serde_json::json!({"temperature":0.2}), &state);
+                tx.send(()).expect("save result");
+            }));
+        }
+        {
+            let state = state.clone();
+            let tx = tx.clone();
+            handles.push(std::thread::spawn(move || {
+                let _ = crate::api::prompt::system_directive(&state);
+                tx.send(()).expect("directive result");
+            }));
+        }
+        {
+            let exe = exe.clone();
+            let data = data.clone();
+            let tx = tx.clone();
+            handles.push(std::thread::spawn(move || {
+                let _ = crate::engine::run_config(&exe, &data);
+                tx.send(()).expect("config result");
+            }));
+        }
+        {
+            let exe = exe.clone();
+            let data = data.clone();
+            let tx = tx.clone();
+            handles.push(std::thread::spawn(move || {
+                let _ = crate::engine::purge_ghost_model(&exe, &data);
+                tx.send(()).expect("purge result");
+            }));
+        }
+        for _ in 0..4 {
+            rx.recv_timeout(std::time::Duration::from_secs(15)).expect("mode gate deadlocked");
+        }
+        for handle in handles {
+            handle.join().expect("writer thread");
+        }
+        assert!(directive.exists(), "Build Mode created the lazy directive");
+        assert_eq!(run_settings(&state).expect("saved settings")["temperature"].as_f64(), Some(0.2));
+
+        std::fs::write(&settings, br#"{"mode":"plan"}"#).expect("Plan settings");
+        let marker = data.join("gate-marker.txt");
+        assert!(super::with_build_mode_write_gate(&data, || {
+            std::fs::write(&marker, "suppressed").expect("marker write");
+        }).is_none());
+        assert!(!marker.exists(), "Plan Mode suppressed the gated write");
+        let _ = std::fs::remove_file(&directive);
+        assert_eq!(crate::api::prompt::system_directive(&state), crate::api::prompt::DEFAULT_SYSTEM_DIRECTIVE);
+        assert!(!directive.exists(), "Plan Mode did not recreate the directive");
+
+        std::fs::write(&settings, br#"{"mode":"auto"}"#).expect("Build settings again");
+        assert!(super::with_build_mode_write_gate(&data, || {
+            std::fs::write(&marker, "allowed").expect("marker write");
+        }).is_some());
+        assert!(marker.exists(), "Build Mode allowed the gated write");
+
+        std::fs::write(&settings, br#"{"mode":"plan"}"#).expect("Plan settings again");
+        std::fs::write(&config, b"{ definitely not json").expect("corrupt config");
+        let (_, cfg) = crate::engine::run_config(&exe, &data).expect("in-memory default");
+        assert_eq!(cfg, crate::engine::default_launch_config());
+        let corrupt_backups = std::fs::read_dir(&data).expect("data entries").flatten().filter(|entry| {
+            entry.file_name().to_string_lossy().starts_with("engine_config.json.corrupt.")
+        }).count();
+        assert_eq!(corrupt_backups, 0, "Plan Mode created no corrupt backup");
+        assert!(crate::engine::purge_ghost_model(&exe, &data).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

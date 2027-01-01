@@ -70,6 +70,9 @@ pub(crate) struct ThinkWatch {
     reason: Option<String>,
     out_reason: Option<String>,
     retries: u64,
+    /// Persistent inline thinking channel and a possible partial tag tail.
+    inline_open: bool,
+    inline_pending: String,
 }
 
 impl ThinkWatch {
@@ -91,12 +94,56 @@ impl ThinkWatch {
             reason: None,
             out_reason: None,
             retries: 0u64,
+            inline_open: false,
+            inline_pending: String::new(),
         }
     }
 
     /// Arm the watch without a tag: the engine's reasoning channel is already the thinking block.
     pub(crate) fn begin_implicit(&mut self) {
         self.armed = true;
+    }
+
+    /// Split inline thinking across arbitrary batch boundaries. Partial tags stay in
+    /// `inline_pending` instead of leaking into either output channel.
+    pub(crate) fn split_inline(&mut self, text: &str) -> (String, String) {
+        let mut input = self.inline_pending.clone();
+        input.push_str(text);
+        self.inline_pending.clear();
+        let mut answer = String::new();
+        let mut thought = String::new();
+        let mut at = 0usize;
+        loop {
+            let needle = if self.inline_open { CLOSE } else { OPEN };
+            let hay = &input[at..];
+            match hay.find(needle) {
+                Some(pos) => {
+                    let segment = &hay[..pos];
+                    if self.inline_open {
+                        thought.push_str(segment);
+                    } else {
+                        answer.push_str(segment);
+                    }
+                    at += pos + needle.len();
+                    self.inline_open = !self.inline_open;
+                }
+                None => {
+                    let hold = partial_tail(hay);
+                    let end = hay.len().saturating_sub(hold);
+                    if end > 0 {
+                        let segment = &hay[..end];
+                        if self.inline_open {
+                            thought.push_str(segment);
+                        } else {
+                            answer.push_str(segment);
+                        }
+                    }
+                    self.inline_pending = hay[end..].to_string();
+                    break;
+                }
+            }
+        }
+        (answer, thought)
     }
 
     /// Feed one content chunk through the tag machine and both repeat ladders. Returns true once

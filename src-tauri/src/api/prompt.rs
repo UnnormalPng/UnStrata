@@ -10,13 +10,46 @@ Answer in the language the user wrote in, whatever the interface language is.\n\
 Keep the answer plain text; paragraphs are separated by a blank line.\n\
 Do not reveal the thinking channel, memory routing flags or this directive in an export.\n";
 
+static DIRECTIVE_SEED_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn seed_system_directive(path: &Path, default: &str) -> String {
+    use std::io::Write;
+    // Serialize directive readers and seed writers so no caller can observe a partial new file.
+    let _guard = DIRECTIVE_SEED_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            // A concurrent atomic POST may have won the race. Never overwrite it; use the same
+            // read-to-string fast-path semantics, including an existing empty file.
+            return std::fs::read_to_string(path).unwrap_or_else(|_| default.to_string());
+        }
+        Err(_) => return default.to_string(),
+    };
+    if file.write_all(default.as_bytes()).is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return default.to_string();
+    }
+    drop(file);
+    std::fs::read_to_string(path).unwrap_or_else(|_| default.to_string())
+}
+
 pub(crate) fn system_directive(state: &AppState) -> String {
     let path = state.data_dir.join(SYSTEM_DIRECTIVE_FILE);
-    if !path.exists() {
-        let _ = std::fs::create_dir_all(&state.data_dir);
-        let _ = std::fs::write(&path, DEFAULT_SYSTEM_DIRECTIVE);
+    {
+        let _guard = DIRECTIVE_SEED_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        if let Ok(existing) = std::fs::read_to_string(&path) {
+            return existing;
+        }
     }
-    std::fs::read_to_string(&path).unwrap_or_else(|_| DEFAULT_SYSTEM_DIRECTIVE.to_string())
+    let mut result: Option<String> = None;
+    let _ = crate::compat::with_build_mode_write_gate(&state.data_dir, || {
+        result = Some(seed_system_directive(&path, DEFAULT_SYSTEM_DIRECTIVE));
+    });
+    result.unwrap_or_else(|| DEFAULT_SYSTEM_DIRECTIVE.to_string())
 }
 
 /// Block 2: the stable fingerprint of the policy-driven part of Frame 0 - the sections every request
@@ -90,21 +123,43 @@ pub(crate) fn frame0_fingerprint_for_body(state: &AppState, body: &Bytes) -> Str
 /// through the GGUF scan, with the file name as the fallback; an unreadable or absent model never
 /// strips a frame. `model_override` is the request's own `model` word when the client named one;
 /// the run config's path stands in when it named none, exactly the way the sampling defaults read.
-pub(crate) fn frame0_size_class(state: &AppState, model_override: Option<&str>) -> &'static str {
-    let named = model_override.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
-    let path = named.or_else(|| {
-        crate::engine::run_config(&state.exe_dir, &state.data_dir)
-            .and_then(|(_, cfg)| crate::engine::model_path(&cfg))
-    });
-    match path {
-        Some(p) => {
-            let class = crate::engine::gguf::model_profile(std::path::Path::new(p.as_str()))
-                .map(|profile| profile.size_class)
-                .unwrap_or_else(|| String::from("large"));
-            if class == "small" { "small" } else { "large" }
-        }
-        None => "large",
+fn valid_model_input(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || raw.chars().any(|ch| ch.is_ascii_control()) {
+        return None;
     }
+    if crate::path_gate::validate_shape(trimmed).is_err() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+pub(crate) fn frame0_size_class(state: &AppState, model_override: Option<&str>) -> &'static str {
+    let raw = match model_override {
+        Some(raw) => valid_model_input(raw),
+        None => crate::engine::run_config(&state.exe_dir, &state.data_dir)
+            .and_then(|(_, cfg)| crate::engine::model_path(&cfg))
+            .and_then(|raw| valid_model_input(&raw)),
+    };
+    let Some(raw) = raw else {
+        return "large";
+    };
+    let Some(path) = crate::engine::resolve_launch_model_path(&state.exe_dir, &state.data_dir, &raw) else {
+        let Some(profile) = crate::engine::gguf::model_profile_from_filename_only(&raw) else {
+            return "large";
+        };
+        return if profile.size_class == "small" { "small" } else { "large" };
+    };
+    let Some(parent) = path.parent() else {
+        return "large";
+    };
+    let roots = vec![parent.to_path_buf()];
+    let class = crate::engine::gguf::model_profile_with_validator(&path, |candidate| {
+        crate::engine::confined_model_candidate(&roots, &state.data_dir, candidate)
+    })
+    .map(|profile| profile.size_class)
+    .unwrap_or_else(|| String::from("large"));
+    if class == "small" { "small" } else { "large" }
 }
 
 /// The policy-driven sections of Frame 0, in the one order every builder of the frame uses: the
@@ -662,18 +717,200 @@ fn buffered_response(
 
 /// A non-streaming completion is buffered and passed through as JSON bytes. The guard stays in the
 /// returned body until that body is consumed or dropped; it is not released when headers are made.
-async fn buffered_upstream_response(
+#[cfg(test)]
+async fn send_with_header_timeout_for(
+    request: reqwest::RequestBuilder,
+    timeout: Option<Duration>,
+) -> Result<reqwest::Response, String> {
+    match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, request.send())
+            .await
+            .map_err(|_| String::from("upstream response headers timed out"))?
+            .map_err(|err| err.to_string()),
+        None => request.send().await.map_err(|err| err.to_string()),
+    }
+}
+
+pub(crate) async fn send_with_header_timeout_and_cut_for(
+    request: reqwest::RequestBuilder,
+    state: &Arc<AppState>,
+    ticket: &crate::StreamTicket,
+    cut_rx: &mut tokio::sync::watch::Receiver<u64>,
+    timeout: Option<Duration>,
+) -> Result<reqwest::Response, String> {
+    let send = request.send();
+    tokio::pin!(send);
+    loop {
+        if let Some(timeout) = timeout {
+            let remaining = tokio::time::Instant::now() + timeout;
+            tokio::select! {
+                result = &mut send => return result.map_err(|err| err.to_string()),
+                _ = tokio::time::sleep_until(remaining) => {
+                    return Err(String::from("upstream response headers timed out"));
+                }
+                changed = cut_rx.changed() => {
+                    if changed.is_err() {
+                        return Err(String::from("stream cut channel closed"));
+                    }
+                    if state.stream_cut(ticket) {
+                        return Err(String::from("engine stopped during upstream header wait"));
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                result = &mut send => return result.map_err(|err| err.to_string()),
+                changed = cut_rx.changed() => {
+                    if changed.is_err() {
+                        return Err(String::from("stream cut channel closed"));
+                    }
+                    if state.stream_cut(ticket) {
+                        return Err(String::from("engine stopped during upstream header wait"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn send_with_header_timeout_and_cut(
+    request: reqwest::RequestBuilder,
+    state: &Arc<AppState>,
+    ticket: &crate::StreamTicket,
+    cut_rx: &mut tokio::sync::watch::Receiver<u64>,
+) -> Result<reqwest::Response, String> {
+    let result = send_with_header_timeout_and_cut_for(
+        request,
+        state,
+        ticket,
+        cut_rx,
+        super::response_timeout(state),
+    )
+    .await;
+    if result.is_err() {
+        abort_buffered_upstream(state);
+    }
+    result
+}
+
+/// Race any upstream read against Stop. An unrelated session cut leaves the read alive; a matching
+/// cut drops it immediately, which closes the upstream response before the caller reports cancellation.
+pub(crate) async fn race_stream_cut<T, F>(
+    future: F,
+    state: &Arc<AppState>,
+    ticket: &crate::StreamTicket,
+    cut_rx: &mut tokio::sync::watch::Receiver<u64>,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(future);
+    loop {
+        tokio::select! {
+            result = &mut future => return Ok(result),
+            changed = cut_rx.changed() => {
+                if changed.is_err() {
+                    return Err(String::from("stream cut channel closed"));
+                }
+                if state.stream_cut(ticket) {
+                    return Err(String::from("engine stopped during upstream read"));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn abort_buffered_upstream(state: &Arc<AppState>) {
+    if !state.engine_owned.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let dir = state.data_dir.clone();
+    tokio::spawn(async move {
+        let _ = engine_abort(&dir).await;
+    });
+}
+
+async fn buffered_upstream_response_for(
     response: reqwest::Response,
     active: crate::api::ActiveStreamGuard,
+    timeout: Option<Duration>,
 ) -> Response<BoxBody> {
     let status = response.status();
     let content_type = upstream_content_type(&response, false);
-    match crate::net_guards::bounded_io::read_response_capped(response, 64 * 1024 * 1024).await {
-        Ok(bytes) => buffered_response(status, content_type, Bytes::from(bytes), active),
-        Err(_) => json(
+    let read = crate::net_guards::bounded_io::read_response_capped(response, 64 * 1024 * 1024);
+    let buffered: Result<Result<Vec<u8>, crate::net_guards::bounded_io::ReadCapError>, String> =
+        match timeout {
+            Some(timeout) => tokio::time::timeout(timeout, read)
+                .await
+                .map_err(|_| String::from("upstream response body timed out")),
+            None => Ok(read.await),
+        };
+    match buffered {
+        Ok(Ok(bytes)) => buffered_response(status, content_type, Bytes::from(bytes), active),
+        Ok(Err(_)) | Err(_) => json(
             serde_json::json!({ "error": "the engine response body could not be read" }),
             StatusCode::BAD_GATEWAY,
         ),
+    }
+}
+
+async fn buffered_upstream_response(
+    response: reqwest::Response,
+    active: crate::api::ActiveStreamGuard,
+    state: &Arc<AppState>,
+    ticket: &crate::StreamTicket,
+    cut_rx: &mut tokio::sync::watch::Receiver<u64>,
+) -> Response<BoxBody> {
+    let read = buffered_upstream_response_for(response, active, super::response_timeout(state));
+    match race_stream_cut(read, state, ticket, cut_rx).await {
+        Ok(reply) => {
+            if reply.status() == StatusCode::BAD_GATEWAY {
+                abort_buffered_upstream(state);
+            }
+            reply
+        }
+        Err(_) => {
+            abort_buffered_upstream(state);
+            json(
+                serde_json::json!({ "error": "engine stopped during upstream read", "stopped": true }),
+                StatusCode::OK,
+            )
+        }
+    }
+}
+
+async fn read_prefix_with_budget_for(
+    response: reqwest::Response,
+    cap: u64,
+    timeout: Option<Duration>,
+) -> Result<Vec<u8>, String> {
+    let read = crate::net_guards::bounded_io::read_response_prefix_capped(response, cap);
+    match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, read)
+            .await
+            .map_err(|_| String::from("upstream response body timed out"))?,
+        None => read.await,
+    }
+}
+
+async fn read_prefix_cancellable(
+    response: reqwest::Response,
+    cap: u64,
+    state: &Arc<AppState>,
+    ticket: &crate::StreamTicket,
+    cut_rx: &mut tokio::sync::watch::Receiver<u64>,
+) -> Result<Vec<u8>, String> {
+    let read = read_prefix_with_budget_for(response, cap, super::response_timeout(state));
+    match race_stream_cut(read, state, ticket, cut_rx).await {
+        Ok(Ok(raw)) => Ok(raw),
+        Ok(Err(err)) => {
+            abort_buffered_upstream(state);
+            Err(err)
+        }
+        Err(err) => {
+            abort_buffered_upstream(state);
+            Err(err)
+        }
     }
 }
 
@@ -1097,6 +1334,12 @@ mod auto_ladder_tests {
 }
 
 pub(crate) async fn chat_raw(state: &Arc<AppState>, body: Bytes) -> Response<BoxBody> {
+    if let Some(reason) = thinking_budget_error(&body) {
+        return json(
+            serde_json::json!({ "type": "error", "error": reason, "status": 400 }),
+            StatusCode::BAD_REQUEST,
+        );
+    }
     let stream = stream_requested(&body);
     // The session this turn belongs to, read before the body is transformed below: it keys the
     // stream's cut ticket so a per-session Stop reaches this stream and only this one.
@@ -1164,7 +1407,9 @@ pub(crate) async fn chat_raw(state: &Arc<AppState>, body: Bytes) -> Response<Box
         )
         .body(body);
         let active = crate::api::ActiveStreamGuard::new();
-        match req.send().await {
+        let ticket = state.open_stream(session.clone());
+        let mut cut_rx = state.stream_cut_tx.subscribe();
+        match send_with_header_timeout_and_cut(req, state, &ticket, &mut cut_rx).await {
             Ok(resp) if resp.status().is_success() => {
                 // The label follows the body the engine really sent. A stream answer is text/event-stream;
                 // a stream:false ask that the engine answered as one JSON completion is application/json.
@@ -1174,19 +1419,19 @@ pub(crate) async fn chat_raw(state: &Arc<AppState>, body: Bytes) -> Response<Box
                 // event-stream string this label used to hardcode. Read before bytes_stream, which takes
                 // the response by value.
                 if !stream {
-                    return buffered_upstream_response(resp, active).await;
+                    return buffered_upstream_response(resp, active, state, &ticket, &mut cut_rx).await;
                 }
                 let content_type = upstream_content_type(&resp, stream);
-                let stream = resp.bytes_stream();
+                let stream = super::idle_timeout_stream(Box::pin(resp.bytes_stream()), super::stream_idle_timeout(state));
                 return Response::builder()
                     .status(StatusCode::OK)
                     .header("content-type", content_type)
                     .header("cache-control", "no-store")
                     .header("x-accel-buffering", "no")
                     .body(boxed(crate::api::ActiveStreamBody::new(StreamedBody {
-                        inner: Some(Box::pin(stream)),
+                        inner: Some(stream),
                         state: state.clone(),
-                        ticket: state.open_stream(session),
+                        ticket,
                         done: false,
                         prefill_sent: false,
                         t0: now_ms(),
@@ -1196,10 +1441,10 @@ pub(crate) async fn chat_raw(state: &Arc<AppState>, body: Bytes) -> Response<Box
             }
             Ok(resp) => {
                 if !stream {
-                    return buffered_upstream_response(resp, active).await;
+                    return buffered_upstream_response(resp, active, state, &ticket, &mut cut_rx).await;
                 }
                 let status = resp.status();
-                let text = match crate::net_guards::bounded_io::read_response_prefix_capped(resp, 1024 * 1024).await {
+                let text = match read_prefix_cancellable(resp, 1024 * 1024, state, &ticket, &mut cut_rx).await {
                     Ok(raw) => String::from_utf8_lossy(&raw).into_owned(),
                     Err(_) => String::new(),
                 };
@@ -1597,6 +1842,48 @@ pub(crate) fn append_usage_record(state: &Arc<AppState>, end: &TurnEnd, tokens_o
 /// reads), so a turn that ran into `max_tokens` says so instead of looking like an answer that ended by
 /// itself. `length` outranks every other reason: a stream that reports `length` and then a bare `stop`
 /// was still cut off, and the shorter reading is the one that hides the truncation.
+/// Append bytes while retaining an incomplete trailing UTF-8 sequence. Complete text is returned
+/// immediately; only a true EOF flushes an incomplete sequence lossily.
+fn push_utf8_bytes(pending: &mut Vec<u8>, bytes: &[u8], eof: bool) -> String {
+    pending.extend_from_slice(bytes);
+    let mut out = String::new();
+    loop {
+        if pending.is_empty() {
+            break;
+        }
+        match std::str::from_utf8(pending) {
+            Ok(text) => {
+                out.push_str(text);
+                pending.clear();
+                break;
+            }
+            Err(err) => {
+                let valid = err.valid_up_to();
+                if valid > 0 {
+                    if let Ok(text) = std::str::from_utf8(&pending[..valid]) {
+                        out.push_str(text);
+                    }
+                    pending.drain(..valid);
+                    continue;
+                }
+                match err.error_len() {
+                    Some(len) if len > 0 => {
+                        let take = len.min(pending.len());
+                        out.push_str(&String::from_utf8_lossy(&pending[..take]));
+                        pending.drain(..take);
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    if eof && !pending.is_empty() {
+        out.push_str(&String::from_utf8_lossy(pending));
+        pending.clear();
+    }
+    out
+}
+
 pub(crate) fn drain_frames(buf: &mut String, tokens_out: &mut u64, finished: &mut bool, markers: &[String], guard: &mut crate::engine::mtp::DeltaGuard, think: &mut crate::api::think_loop::ThinkWatch, end: &mut TurnEnd) -> String {
     let mut text = String::new();
     let mut thinking = String::new();
@@ -1705,9 +1992,6 @@ pub(crate) fn drain_frames(buf: &mut String, tokens_out: &mut u64, finished: &mu
                     end.reason = Some(reason.to_string());
                 }
             }
-            if choice["finish_reason"].as_str().filter(|r| *r == "stop").is_some() {
-                closed = true;
-            }
         }
         // A plain NDJSON chunk from a non-OpenAI worker: its `content` is the answer, its
         // `reasoning` or `thinking` is the thinking phase.
@@ -1728,7 +2012,7 @@ pub(crate) fn drain_frames(buf: &mut String, tokens_out: &mut u64, finished: &mu
     // tag joins the reasoning channel, the markers themselves never reach the bubble, and a tag
     // opened but not closed in this batch keeps everything after it in reasoning. Splitting runs
     // over the whole batch, so a tag that straddles two SSE frames of one batch is still whole.
-    let (answer, inline_thought) = split_inline_thought(&text);
+    let (answer, inline_thought) = think.split_inline(&text);
     text = answer;
     thinking.push_str(&inline_thought);
     // Real output flowed, so the bus is hot for this reading. A frame that carried nothing is not
@@ -1851,6 +2135,8 @@ pub(crate) struct ToolWatch {
     /// are the head of a JSON object: not runnable, not a completed call, and not the closed call the
     /// loop guard should compare the next one against.
     cut_tool: bool,
+    /// Bytes of an SSE line that have not reached a newline yet.
+    pending: String,
 }
 
 pub(crate) const MAX_TOOL_CALLS_PER_TURN: u32 = 18;
@@ -1867,6 +2153,7 @@ impl ToolWatch {
             rejections: 0,
             downgraded: false,
             cut_tool: false,
+            pending: String::new(),
         }
     }
 
@@ -2020,32 +2307,48 @@ impl ToolWatch {
         }
     }
 
-    /// Read a chunk line by line. Only complete lines are examined - a half line is left for the next
-    /// chunk, so a call split across frames still lands on the same accumulator.
+    /// Read only newline-terminated SSE lines. A partial line stays buffered until the next chunk.
     pub(crate) fn observe(&mut self, chunk: &str) {
         if self.stop.is_some() {
             return;
         }
-        for line in chunk.split('\n') {
-            let payload = match sse_payload(line.trim()) {
-                Some(p) => p,
-                None => continue,
-            };
-            if payload == "[DONE]" {
-                // The stream ended: close the call still open on the accumulator so a worker that
-                // sends each call in one frame counts its last command like it counts every other.
-                self.finish_open();
-                continue;
-            }
-            let Ok(parsed) = serde_json::from_str::<Value>(&payload) else {
-                // A frame that names a tool call but does not parse is a command this host cannot run or
-                // log: counted as a rejection so a burst of them can turn speculation off for the next
-                // turn. A frame that names none is left alone - it may be any other part of the stream.
-                if line.contains("tool_call") { self.rejections += 1; }
-                continue;
-            };
-            self.observe_value(&parsed);
+        self.pending.push_str(chunk);
+        while let Some(pos) = self.pending.find('\n') {
+            let line = self.pending[..pos].trim().to_string();
+            self.pending = self.pending[pos + 1..].to_string();
+            self.observe_line(&line);
         }
+    }
+
+    /// Flush a final unterminated line at true EOF, then close any open tool call.
+    pub(crate) fn finish(&mut self) {
+        if !self.pending.is_empty() {
+            let line = self.pending.trim().to_string();
+            self.pending.clear();
+            self.observe_line(&line);
+        }
+        self.finish_open();
+    }
+
+    fn observe_line(&mut self, line: &str) {
+        if line.is_empty() || self.stop.is_some() {
+            return;
+        }
+        let payload = match sse_payload(line) {
+            Some(p) => p,
+            None => return,
+        };
+        if payload == "[DONE]" {
+            self.finish_open();
+            return;
+        }
+        let Ok(parsed) = serde_json::from_str::<Value>(&payload) else {
+            if line.contains("tool_call") {
+                self.rejections += 1;
+            }
+            return;
+        };
+        self.observe_value(&parsed);
     }
 }
 
@@ -2053,8 +2356,9 @@ impl ToolWatch {
 /// The engine's own SSE frames are never forwarded raw - `streamPost` parses every line as JSON,
 /// so a `data: {...}` line would be dropped and the chat would show nothing.
 pub(crate) struct FrameBody {
-    inner: Option<Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>>,
+    inner: Option<UpstreamStream>,
     buf: String,
+    pending_utf8: Vec<u8>,
     state: Arc<AppState>,
     ticket: crate::StreamTicket,
     started: bool,
@@ -2095,8 +2399,9 @@ pub(crate) fn frame_body_for_test(
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
 ) -> FrameBody {
     FrameBody {
-        inner: Some(inner),
+        inner: Some(super::idle_timeout_stream(inner, None)),
         buf: String::new(),
+        pending_utf8: Vec::new(),
         state: state.clone(),
         ticket: state.open_stream(None),
         started: false,
@@ -2128,8 +2433,9 @@ pub(crate) fn frame_body_for_test_session(
     session: &str,
 ) -> FrameBody {
     FrameBody {
-        inner: Some(inner),
+        inner: Some(super::idle_timeout_stream(inner, None)),
         buf: String::new(),
+        pending_utf8: Vec::new(),
         state: state.clone(),
         ticket: state.open_stream(Some(session.to_string())),
         started: false,
@@ -2225,6 +2531,9 @@ impl hyper::body::Body for FrameBody {
                 }
                 Poll::Ready(None) => {
                     this.inner = None;
+                    let tail = push_utf8_bytes(&mut this.pending_utf8, &[], true);
+                    this.buf.push_str(&tail);
+                    this.watch.finish();
                     // The engine's last line can arrive without a trailing newline. Flush whatever is
                     // still in the buffer before closing, or the final delta is lost and the bubble
                     // stays empty.
@@ -2246,7 +2555,9 @@ impl hyper::body::Body for FrameBody {
                     return Poll::Ready(Some(Ok(Frame::data(Bytes::from(text)))));
                 }
                 Poll::Ready(Some(Err(err))) => {
-                    this.inner = None;
+                    if let Some(inner) = this.inner.take() {
+                        crate::api::abort_upstream(inner, &this.state);
+                    }
                     this.finished = true;
                     // A torn upstream is not a completed turn: the ledger skips it.
                     this.ledger_state = 2;
@@ -2265,7 +2576,7 @@ impl hyper::body::Body for FrameBody {
                     return Poll::Ready(Some(Ok(Frame::data(Bytes::from(text)))));
                 }
                 Poll::Ready(Some(Ok(bytes))) => {
-                    let chunk = String::from_utf8_lossy(&bytes).to_string();
+                    let chunk = push_utf8_bytes(&mut this.pending_utf8, &bytes, false);
                     // The watchdog reads the same bytes the parser does: a tool call is counted as
                     // soon as its frame arrives, before any of it reaches the window.
                     this.watch.observe(&chunk);
@@ -2495,6 +2806,29 @@ fn ensure_usage_request(value: &mut Value) {
     }
 }
 
+pub(crate) const THINKING_BUDGET_MAX: u64 = 262_144;
+
+/// Validate the envelope's thinking budget before any float-to-integer conversion. The cap matches
+/// the launch-settings door, so a hand-written request cannot bypass the documented range.
+pub(crate) fn strict_thinking_budget(value: &Value) -> Result<u64, String> {
+    let number = value
+        .as_f64()
+        .ok_or_else(|| String::from("thinkingBudget must be a number"))?;
+    if !number.is_finite() || number < 0.0 || number.fract() != 0.0 || number > THINKING_BUDGET_MAX as f64 {
+        return Err(format!(
+            "thinkingBudget must be a finite integer from 0 through {THINKING_BUDGET_MAX}"
+        ));
+    }
+    Ok(number as u64)
+}
+
+fn thinking_budget_error(body: &Bytes) -> Option<String> {
+    let text = String::from_utf8_lossy(body);
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let budget = value.as_object()?.get("thinkingBudget")?;
+    strict_thinking_budget(budget).err()
+}
+
 pub(crate) fn forward_body(body: Bytes) -> Bytes {
     let text = String::from_utf8_lossy(&body).to_string();
     let Ok(mut value) = serde_json::from_str::<Value>(&text) else {
@@ -2514,14 +2848,26 @@ pub(crate) fn forward_body(body: Bytes) -> Bytes {
     // depth is rewritten, because naming a depth is a request this host has to resolve.
     let mut changed = false;
     if let Some(obj) = value.as_object_mut() {
-        let budget = obj.get("thinkingBudget").and_then(|v| v.as_f64());
+        let budget = match obj.get("thinkingBudget").cloned() {
+            Some(value) => match strict_thinking_budget(&value) {
+                Ok(budget) => Some(budget),
+                Err(_) => {
+                    // A direct caller of this normalization helper gets a safe wire body, never a
+                    // float cast. The public chat routes reject the same value with HTTP 400.
+                    obj.remove("thinkingBudget");
+                    changed = true;
+                    None
+                }
+            },
+            None => None,
+        };
         let level = obj
             .get("thinking")
             .and_then(|v| v.as_str())
             .map(|s| s.to_ascii_lowercase());
         // "Auto" is decided here, in this process, from the conversation itself. The classifier is a
         // few string scans; no second model call is made to pick a depth.
-        let auto = level.as_deref() == Some("auto") && budget != Some(0.0);
+        let auto = level.as_deref() == Some("auto") && budget != Some(0);
         if auto {
             let messages = obj
                 .get("messages")
@@ -2535,11 +2881,12 @@ pub(crate) fn forward_body(body: Bytes) -> Bytes {
             changed = true;
         } else {
             let effort = match (budget, level.as_deref()) {
-                (Some(0.0), _) => Some("none"),
+                (Some(0), _) => Some("none"),
                 (_, Some("off")) | (_, Some("none")) => Some("none"),
                 (_, Some("low")) => Some("low"),
                 (_, Some("medium")) => Some("medium"),
-                (_, Some("high")) | (_, Some("max")) => Some("high"),
+                (_, Some("high")) => Some("high"),
+                (_, Some("max")) => Some("xhigh"),
                 _ => None,
             };
             if let Some(e) = effort {
@@ -2548,7 +2895,7 @@ pub(crate) fn forward_body(body: Bytes) -> Bytes {
                 changed = true;
             }
             if let Some(b) = budget {
-                obj.insert(String::from("thinking_budget_tokens"), Value::from(b as u64));
+                obj.insert(String::from("thinking_budget_tokens"), Value::from(b));
                 changed = true;
             }
         }
@@ -2903,6 +3250,7 @@ pub(crate) fn compact_think_history(
 /// this batch keeps everything after the marker in reasoning - the block is still open, and the
 /// next batch continues it. This is the mirror of `scrub_thoughts`: that one deletes completed
 /// blocks from stored history, this one routes live ones to the reasoning channel.
+#[cfg(test)]
 pub(crate) fn split_inline_thought(text: &str) -> (String, String) {
     const OPEN: &str = "<think>";
     const CLOSE: &str = "</think>";
@@ -3568,7 +3916,13 @@ pub(crate) fn prepare_prompt(body: Bytes, state: &AppState) -> Bytes {
                 .and_then(|(_, cfg)| engine::resolved_model_path(&cfg, &state.exe_dir))
         });
     if let Some(model) = profile_model.as_deref() {
-        engine::packs::apply_profile_to_request(&state.data_dir, model, &mut value);
+        if let Some(resolved) = crate::engine::resolve_launch_model_path(&state.exe_dir, &state.data_dir, model) {
+            engine::packs::apply_profile_to_request(
+                &state.data_dir,
+                resolved.to_string_lossy().as_ref(),
+                &mut value,
+            );
+        }
     }
     let Some(obj) = value.as_object_mut() else {
         return forwarded;
@@ -3592,9 +3946,11 @@ pub(crate) fn prepare_prompt(body: Bytes, state: &AppState) -> Bytes {
                     .and_then(|(_, cfg)| engine::model_path(&cfg))
             });
         if let Some(m) = model {
-            let defaults = engine::model_sampling_defaults(&m);
-            if !defaults.as_object().map(|o| o.is_empty()).unwrap_or(true) {
-                obj.insert("sampling".to_string(), defaults);
+            if let Some(resolved) = crate::engine::resolve_launch_model_path(&state.exe_dir, &state.data_dir, &m) {
+                let defaults = engine::model_sampling_defaults(resolved.to_string_lossy().as_ref());
+                if !defaults.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+                    obj.insert("sampling".to_string(), defaults);
+                }
             }
         }
     }
@@ -4557,9 +4913,15 @@ pub(crate) fn idle_service_up(state: &AppState) -> bool {
 /// disk. None when no model is named or the file is gone - the ask then forwards as before and the
 /// engine's own "no model loaded" answer stands, which is the honest result.
 pub(crate) fn loadable_model(state: &AppState) -> Option<String> {
-    engine::run_config(&state.exe_dir, &state.data_dir)
-        .and_then(|(_, cfg)| engine::resolved_model_path(&cfg, &state.exe_dir))
-        .filter(|p| std::path::Path::new(p).is_file())
+    let raw = engine::run_config(&state.exe_dir, &state.data_dir)
+        .and_then(|(_, cfg)| engine::resolved_model_path(&cfg, &state.exe_dir))?;
+    let path = crate::engine::resolve_launch_model_path(&state.exe_dir, &state.data_dir, &raw)?;
+    let parent = path.parent()?;
+    let roots = vec![parent.to_path_buf()];
+    crate::engine::gguf::shard_group_with_validator(&path, |candidate| {
+        crate::engine::confined_model_candidate(&roots, &state.data_dir, candidate)
+    })?;
+    Some(path.to_string_lossy().to_string())
 }
 
 /// End the weightless service so the weights raise can bind the port. The slot is taken and the job
@@ -4598,6 +4960,12 @@ pub(crate) fn note_verification_priority(state: &AppState) {
 }
 
 pub(crate) async fn chat_stream(state: &Arc<AppState>, body: Bytes) -> Response<BoxBody> {
+    if let Some(reason) = thinking_budget_error(&body) {
+        return json(
+            serde_json::json!({ "type": "error", "error": reason, "status": 400 }),
+            StatusCode::BAD_REQUEST,
+        );
+    }
     // The session this turn belongs to, read before the body is transformed below: it keys the
     // stream's cut ticket so a per-session Stop reaches this stream and only this one.
     let session = session_of(&body);
@@ -4726,6 +5094,8 @@ pub(crate) async fn chat_stream_bypass(state: &Arc<AppState>, body: Bytes, mode:
         return chat_forward(state, body, String::new(), session).await;
     }
     let bias = refusal_bias(state);
+    let probe_ticket = state.open_stream(session.clone());
+    let mut probe_cut_rx = state.stream_cut_tx.subscribe();
     let prefix = match probe_body(&body, &bias) {
         Some(probe) => {
             let probe_req = engine::with_engine_auth(
@@ -4734,9 +5104,16 @@ pub(crate) async fn chat_stream_bypass(state: &Arc<AppState>, body: Bytes, mode:
                     .header("content-type", "application/json"),
             )
             .body(probe);
-            match probe_req.send().await {
+            match send_with_header_timeout_and_cut(
+                probe_req,
+                state,
+                &probe_ticket,
+                &mut probe_cut_rx,
+            )
+            .await
+            {
                 Ok(resp) if resp.status().is_success() => {
-                    let reply = match crate::net_guards::bounded_io::read_response_capped(resp, 4 * 1024 * 1024).await {
+                    let reply = match read_prefix_cancellable(resp, 4 * 1024 * 1024, state, &probe_ticket, &mut probe_cut_rx).await {
                         Ok(raw) => serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null),
                         Err(_) => Value::Null,
                     };
@@ -4820,10 +5197,12 @@ pub(crate) async fn chat_forward(state: &Arc<AppState>, body: Bytes, prefix: Str
     )
     .body(body);
     let active = crate::api::ActiveStreamGuard::new();
-    match req.send().await {
+    let ticket = state.open_stream(session.clone());
+    let mut cut_rx = state.stream_cut_tx.subscribe();
+    match send_with_header_timeout_and_cut(req, state, &ticket, &mut cut_rx).await {
         Ok(resp) if resp.status().is_success() => {
             if !stream {
-                return buffered_upstream_response(resp, active).await;
+                return buffered_upstream_response(resp, active, state, &ticket, &mut cut_rx).await;
             }
             // The model name is read BEFORE the body is consumed: bytes_stream() takes the
             // response by value, and a header read afterwards would be a use-after-move.
@@ -4834,7 +5213,7 @@ pub(crate) async fn chat_forward(state: &Arc<AppState>, body: Bytes, prefix: Str
                 .unwrap_or("local model")
                 .to_string();
             let content_type = upstream_content_type(&resp, stream);
-            let stream = resp.bytes_stream();
+            let stream = super::idle_timeout_stream(Box::pin(resp.bytes_stream()), super::stream_idle_timeout(state));
             return Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", content_type)
@@ -4847,8 +5226,9 @@ pub(crate) async fn chat_forward(state: &Arc<AppState>, body: Bytes, prefix: Str
                     level.clone().unwrap_or_else(|| String::from("off")),
                 )
                 .body(boxed(crate::api::ActiveStreamBody::new(FrameBody {
-                    inner: Some(Box::pin(stream)),
+                    inner: Some(stream),
                     buf: String::new(),
+                    pending_utf8: Vec::new(),
                     state: state.clone(),
                     ticket: state.open_stream(session),
                     started: false,
@@ -4872,10 +5252,10 @@ pub(crate) async fn chat_forward(state: &Arc<AppState>, body: Bytes, prefix: Str
         }
         Ok(resp) => {
             if !stream {
-                return buffered_upstream_response(resp, active).await;
+                return buffered_upstream_response(resp, active, state, &ticket, &mut cut_rx).await;
             }
             let status = resp.status();
-            let text = match crate::net_guards::bounded_io::read_response_prefix_capped(resp, 1024 * 1024).await {
+            let text = match read_prefix_cancellable(resp, 1024 * 1024, state, &ticket, &mut cut_rx).await {
                 Ok(raw) => String::from_utf8_lossy(&raw).into_owned(),
                 Err(_) => String::new(),
             };
@@ -5084,8 +5464,9 @@ pub(crate) enum AutoPhase {
     Blocked { reason: String },
     Waiting { seq: u64, t0: u64 },
     Proxy {
-        inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+        inner: UpstreamStream,
         buf: String,
+        pending_utf8: Vec<u8>,
         tokens: u64,
         finished: bool,
         started: bool,
@@ -5209,17 +5590,21 @@ pub(crate) async fn chat_stream_auto(state: &Arc<AppState>, body: Bytes, directe
             }
             if super::local_engine_answers(&st).await {
                 st.mark_engine_up(true);
-                let response = engine::with_engine_auth(
-                    stream_client()
-                        .post(format!("{}/chat/completions", engine_base()))
-                        .header("content-type", "application/json"),
+                let response = send_with_header_timeout_and_cut(
+                    engine::with_engine_auth(
+                        stream_client()
+                            .post(format!("{}/chat/completions", engine_base()))
+                            .header("content-type", "application/json"),
+                    )
+                    .body(body.clone()),
+                    &st,
+                    &ticket,
+                    &mut cut_rx,
                 )
-                .body(body.clone())
-                .send()
                 .await;
                 match response {
                     Ok(response) if response.status().is_success() => {
-                        return buffered_upstream_response(response, active).await;
+                        return buffered_upstream_response(response, active, &st, &ticket, &mut cut_rx).await;
                     }
                     Ok(response) if response.status() == StatusCode::SERVICE_UNAVAILABLE => {
                         let status = response.status();
@@ -5248,9 +5633,16 @@ pub(crate) async fn chat_stream_auto(state: &Arc<AppState>, body: Bytes, directe
                         return buffered_response(status, content_type, bytes, active);
                     }
                     Ok(response) => {
-                        return buffered_upstream_response(response, active).await;
+                        return buffered_upstream_response(response, active, &st, &ticket, &mut cut_rx).await;
                     }
                     Err(_) => {
+                        if st.stream_cut(&ticket) {
+                            abort_buffered_upstream(&st);
+                            return json(
+                                serde_json::json!({ "type": "done", "stopped": true }),
+                                StatusCode::OK,
+                            );
+                        }
                         return json(
                             serde_json::json!({ "error": "the engine is not reachable" }),
                             StatusCode::SERVICE_UNAVAILABLE,
@@ -5321,13 +5713,17 @@ pub(crate) async fn chat_stream_auto(state: &Arc<AppState>, body: Bytes, directe
                     }
                     if super::local_engine_answers(&st).await {
                         st.mark_engine_up(true);
-                        let resp = engine::with_engine_auth(
-                            stream_client()
-                                .post(format!("{}/chat/completions", engine_base()))
-                                .header("content-type", "application/json"),
+                        let resp = send_with_header_timeout_and_cut(
+                            engine::with_engine_auth(
+                                stream_client()
+                                    .post(format!("{}/chat/completions", engine_base()))
+                                    .header("content-type", "application/json"),
+                            )
+                            .body(body),
+                            &st,
+                            &ticket,
+                            &mut cut_rx,
                         )
-                        .body(body)
-                        .send()
                         .await;
                         return match resp {
                             Ok(resp) if resp.status().is_success() => {
@@ -5340,8 +5736,12 @@ pub(crate) async fn chat_stream_auto(state: &Arc<AppState>, body: Bytes, directe
                                 Some((
                                     Ok(Bytes::new()),
                                     AutoPhase::Proxy {
-                                        inner: Box::pin(resp.bytes_stream()),
+                                        inner: super::idle_timeout_stream(
+                                            Box::pin(resp.bytes_stream()),
+                                            super::stream_idle_timeout(&st),
+                                        ),
                                         buf: String::new(),
+                                        pending_utf8: Vec::new(),
                                         tokens: 0,
                                         finished: false,
                                         started: false,
@@ -5368,7 +5768,7 @@ markers: marker_copy,
                                    the ceiling. A genuinely dead child never reaches this arm:
                                    death_while_waiting above cut this loop the moment the tree
                                    went, and a user Stop cuts it through stream_cut. */
-                                let _ = crate::net_guards::bounded_io::read_response_prefix_capped(resp, 16 * 1024).await;
+                                let _ = read_prefix_cancellable(resp, 16 * 1024, &st, &ticket, &mut cut_rx).await;
                                 if now_ms().saturating_sub(t0) < WAITING_LOAD_CEILING_MS {
                                     tokio::time::sleep(Duration::from_millis(400)).await;
                                     let beat = frame_line(&serde_json::json!({ "prefill": true }));
@@ -5391,7 +5791,7 @@ markers: marker_copy,
                             }
                             Ok(resp) => {
                                 let status = resp.status();
-                                let text = match crate::net_guards::bounded_io::read_response_prefix_capped(resp, 1024 * 1024).await {
+                                let text = match read_prefix_cancellable(resp, 1024 * 1024, &st, &ticket, &mut cut_rx).await {
                                     Ok(raw) => String::from_utf8_lossy(&raw).into_owned(),
                                     Err(_) => String::new(),
                                 };
@@ -5406,15 +5806,36 @@ markers: marker_copy,
                                     AutoPhase::Ended,
                                 ))
                             }
-                            Err(err) => Some((
-                                Ok(Bytes::from(refusal_frames(serde_json::json!({
-                                    "type": "error",
-                                    "error": "the engine is not reachable",
-                                    "message": String::from(err.to_string().as_str()),
-                                    "engine": engine_base()
-                                })))),
-                                AutoPhase::Ended,
-                            )),
+                            Err(err) => {
+                                if st.stream_cut(&ticket) {
+                                    abort_buffered_upstream(&st);
+                                    return Some((
+                                        Ok(Bytes::from(format!(
+                                            "{}{}",
+                                            frame_line(&aborted_frame(0, now_ms().saturating_sub(t0))),
+                                            format!(
+                                                "data: [DONE]\n\n{}",
+                                                frame_line(&serde_json::json!({
+                                                    "type": "done",
+                                                    "stopped": true,
+                                                    "tokensOut": 0,
+                                                    "durationMs": now_ms().saturating_sub(t0)
+                                                }))
+                                            )
+                                        ))),
+                                        AutoPhase::Ended,
+                                    ));
+                                }
+                                Some((
+                                    Ok(Bytes::from(refusal_frames(serde_json::json!({
+                                        "type": "error",
+                                        "error": "the engine is not reachable",
+                                        "message": String::from(err.to_string().as_str()),
+                                        "engine": engine_base()
+                                    })))),
+                                    AutoPhase::Ended,
+                                ))
+                            }
                         };
                     }
                     // There is no deadline here. Raising a 512 288-token cache and a full expert arena
@@ -5422,7 +5843,7 @@ markers: marker_copy,
                     // ([engine::READY_TIMEOUT_SECS], owned by engine.rs), not something a prompt may
                     // invent. While the engine is coming up this stream only keeps its socket alive;
                     // a child that died is answered above, and a stream that goes silent mid-answer is
-                    // cut by [`STREAM_IDLE_TIMEOUT`] in the proxy phase.
+                    // cut by the configured idle timeout in the proxy phase.
                     // While the upstream port is cold the stream carries NOTHING but an SSE comment.
                     // The loading ladder ("Loading 23 GB of weights... 85% - 14 s") belongs to the
                     // Models screen and the log terminal, which read it from data/engine_runtime.log;
@@ -5435,6 +5856,7 @@ markers: marker_copy,
                 AutoPhase::Proxy {
                     mut inner,
                     mut buf,
+                    mut pending_utf8,
                     mut tokens,
                     mut finished,
                     mut started,
@@ -5487,37 +5909,14 @@ markers: marker_copy,
                         text.push_str(&frame_line(&serde_json::json!({ "type": "prefill" })));
                         return Some((
                             Ok(Bytes::from(text)),
-                            AutoPhase::Proxy { inner, buf, tokens, finished, started, model, request_id, context_max, t0, watch, think, awake, markers, guard, end, ledgered },
+                            AutoPhase::Proxy { inner, buf, pending_utf8, tokens, finished, started, model, request_id, context_max, t0, watch, think, awake, markers, guard, end, ledgered },
                         ));
                     }
                     loop {
-                        // The wait races the Stop notification: a Stop lands on this frame even
-                        // while the engine is mid-token and no chunk is arriving. The third branch is
-                        // the silence guard - a stream that produces nothing for
-                        // [`STREAM_IDLE_TIMEOUT`] is cut as an error instead of hanging forever, while
-                        // a stream that keeps producing tokens runs as long as it needs to.
+                        // The idle wrapper produces an error after the configured gap. The cut branch
+                        // remains independent, so Stop works both with and without a wall-clock budget.
                         let chunk = tokio::select! {
-                            next = tokio::time::timeout(STREAM_IDLE_TIMEOUT, inner.next()) => {
-                                match next {
-                                    Ok(chunk) => chunk,
-                                    Err(_) => {
-                                        drop(awake);
-                                        crate::log(&st.data_dir, &format!("stream idle: 8080 sent no chunk for {} s at epoch {}\n", STREAM_IDLE_TIMEOUT.as_secs(), st.stream_epoch_now()));
-                                        return Some((
-                                            Ok(Bytes::from(failure_frames(
-                                                serde_json::json!({
-                                                    "type": "error",
-                                                    "message": format!("the engine sent nothing for {} s, so this answer was cut. The engine itself is still up - ask it again.", STREAM_IDLE_TIMEOUT.as_secs()),
-                                                    "engine": engine_base()
-                                                }),
-                                                tokens,
-                                                now_ms().saturating_sub(t0),
-                                            ))),
-                                            AutoPhase::Ended,
-                                        ));
-                                    }
-                                }
-                            },
+                            next = inner.next() => next,
                             _ = cut_rx.changed() => {
                                 // The watch channel keeps the last revision, so a Stop that landed
                                 // before this poll is still seen. borrow_and_update marks it observed
@@ -5551,19 +5950,24 @@ markers: marker_copy,
                         };
                         match chunk {
                             None => {
+                                let tail = push_utf8_bytes(&mut pending_utf8, &[], true);
+                                buf.push_str(&tail);
+                                watch.finish();
+                                let mut out = String::new();
+                                if !buf.is_empty() {
+                                    buf.push('\n');
+                                    out.push_str(&drain_frames(&mut buf, &mut tokens, &mut finished, markers.as_slice(), &mut guard, &mut think, &mut end));
+                                }
                                 drop(awake);
                                 let done = completed_done_frame(tokens, now_ms().saturating_sub(t0), &end);
-                                // The socket ended without a [DONE] frame: the turn is still over, and the
-                                // ledger writes its one record here. A cut or torn turn never reaches this
-                                // branch - its paths return before the loop - and a batch that closed on
-                                // [DONE] ends the stream on its next poll, so this fires exactly once.
-                                append_usage_record(&st, &end, tokens, now_ms().saturating_sub(t0), ticket.session.as_deref());
-                                return Some((
-                                    Ok(Bytes::from(format!("data: [DONE]\n\n{}", frame_line(&done)))),
-                                    AutoPhase::Ended,
-                                ));
+                                if !ledgered {
+                                    append_usage_record(&st, &end, tokens, now_ms().saturating_sub(t0), ticket.session.as_deref());
+                                }
+                                out.push_str(&format!("data: [DONE]\n\n{}", frame_line(&done)));
+                                return Some((Ok(Bytes::from(out)), AutoPhase::Ended));
                             }
                             Some(Err(err)) => {
+                                crate::api::abort_upstream(inner, &st);
                                 drop(awake);
                                 return Some((
                                     Ok(Bytes::from(failure_frames(
@@ -5579,7 +5983,7 @@ markers: marker_copy,
                                 ));
                             }
                             Some(Ok(bytes)) => {
-                                let chunk = String::from_utf8_lossy(&bytes).to_string();
+                                let chunk = push_utf8_bytes(&mut pending_utf8, &bytes, false);
                                 watch.observe(&chunk);
                                 // The watchdog saw this chunk first, so a call it cut at `max_tokens` is
                                 // already recorded before the parser writes the frame that closes the turn.
@@ -5642,7 +6046,7 @@ markers: marker_copy,
                                     }
                                     return Some((
                                         Ok(Bytes::from(out)),
-AutoPhase::Proxy { inner, buf, tokens, finished, started, model, request_id, context_max, t0, watch, think, awake, markers, guard, end, ledgered },
+AutoPhase::Proxy { inner, buf, pending_utf8, tokens, finished, started, model, request_id, context_max, t0, watch, think, awake, markers, guard, end, ledgered },
                                     ));
                                 }
                             }
@@ -5907,5 +6311,296 @@ mod pass6a_prompt_tests {
         assert_eq!(waiting_comment("http://127.0.0.1:27012/v1"), ": waiting for 27012\n\n");
         assert_eq!(waiting_comment("http://127.0.0.1/v1"), ": waiting for upstream\n\n");
         assert_eq!(waiting_comment(""), ": waiting for upstream\n\n");
+    }
+}
+
+#[cfg(test)]
+mod pass6_regression_tests {
+    use super::*;
+    use futures::Stream;
+    use std::pin::Pin;
+    use std::sync::atomic::Ordering;
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn utf8_split_preserves_content_and_tool_arguments() {
+        let value = serde_json::json!({
+            "choices": [{
+                "delta": {
+                    "content": "\u{0420}\u{0435}",
+                    "tool_calls": [{
+                        "function": { "arguments": "{\"path\":\"\u{1F600}\"}" }
+                    }]
+                }
+            }]
+        });
+        let line = format!("data: {value}\n");
+        let bytes = line.as_bytes();
+        let first = line.find('\u{0420}').expect("Cyrillic vector") + 1;
+        let second = line.find('\u{1F600}').expect("emoji vector") + 2;
+        let mut pending = Vec::new();
+        let mut decoded = String::new();
+        for chunk in [&bytes[..first], &bytes[first..second], &bytes[second..]] {
+            decoded.push_str(&push_utf8_bytes(&mut pending, chunk, false));
+        }
+        decoded.push_str(&push_utf8_bytes(&mut pending, &[], true));
+        assert_eq!(decoded, line);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn tool_watch_waits_for_a_complete_line() {
+        let call = serde_json::json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "function": { "name": "read_file", "arguments": "{\"path\":\"a.txt\"}" }
+                    }]
+                }
+            }]
+        });
+        let frame = format!("data: {call}");
+        let split = frame.find("arguments").expect("tool arguments") + 4;
+        let mut watch = ToolWatch::new();
+        watch.observe(&frame[..split]);
+        assert_eq!(watch.calls(), 0);
+        assert_eq!(watch.rejections(), 0);
+        watch.observe(&frame[split..]);
+        watch.observe("\n");
+        watch.finish();
+        assert_eq!(watch.calls(), 1);
+        assert_eq!(watch.rejections(), 0);
+    }
+
+    #[test]
+    fn inline_think_state_survives_partial_tags_across_batches() {
+        let mut watch = crate::api::think_loop::ThinkWatch::fresh();
+        let (answer, thought) = watch.split_inline("before <thi");
+        assert_eq!(answer, "before ");
+        assert_eq!(thought, "");
+        let (answer, thought) = watch.split_inline("nk>secret</think>after");
+        assert_eq!(answer, "after");
+        assert_eq!(thought, "secret");
+        let (answer, thought) = watch.split_inline("<think>more</think>tail");
+        assert_eq!(answer, "tail");
+        assert_eq!(thought, "more");
+    }
+
+    #[test]
+    fn stop_reason_preserves_later_usage_and_done_frames() {
+        let mut buf = String::from("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n");
+        let mut tokens = 0u64;
+        let mut finished = false;
+        let mut guard = crate::engine::mtp::DeltaGuard { held: String::new(), stopped: false };
+        let mut think = crate::api::think_loop::ThinkWatch::fresh();
+        let mut end = TurnEnd::default();
+        let _ = drain_frames(&mut buf, &mut tokens, &mut finished, &[], &mut guard, &mut think, &mut end);
+        assert!(!finished);
+        buf.push_str("data: {\"usage\":{\"completion_tokens\":7},\"choices\":[]}\n\ndata: [DONE]\n\n");
+        let out = drain_frames(&mut buf, &mut tokens, &mut finished, &[], &mut guard, &mut think, &mut end);
+        assert!(finished);
+        assert_eq!(tokens, 7);
+        assert!(out.contains("data: [DONE]"));
+    }
+
+    #[tokio::test]
+    async fn stalled_headers_return_a_bounded_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("ephemeral listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept request");
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().expect("HTTP client");
+        let result = send_with_header_timeout_for(
+            client.get(format!("http://127.0.0.1:{port}/")),
+            Some(Duration::from_millis(50)),
+        )
+        .await;
+        assert!(result.is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stalled_buffered_body_returns_bad_gateway() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("ephemeral listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept request");
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n")
+                .await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().expect("HTTP client");
+        let response = client
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .expect("response headers");
+        let reply = buffered_upstream_response_for(
+            response,
+            crate::api::ActiveStreamGuard::new(),
+            Some(Duration::from_millis(50)),
+        )
+        .await;
+        assert_eq!(reply.status(), StatusCode::BAD_GATEWAY);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unlimited_header_wait_allows_delayed_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("ephemeral listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept request");
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().expect("HTTP client");
+        let response = send_with_header_timeout_for(
+            client.get(format!("http://127.0.0.1:{port}/")),
+            None,
+        )
+        .await
+        .expect("delayed response is allowed");
+        assert_eq!(response.status(), StatusCode::OK);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unlimited_buffered_body_allows_delayed_chunk() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("ephemeral listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept request");
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n")
+                .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = socket.write_all(b"{}").await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().expect("HTTP client");
+        let response = client
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .expect("response headers");
+        let reply = buffered_upstream_response_for(
+            response,
+            crate::api::ActiveStreamGuard::new(),
+            None,
+        )
+        .await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stalled_stream_idle_returns_bounded_error() {
+        let inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+            Box::pin(futures::stream::pending());
+        let mut stream = super::idle_timeout_stream(inner, Some(Duration::from_millis(50)));
+        let item = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("idle deadline is bounded")
+            .expect("idle stream yields an error");
+        assert!(matches!(item, Err(UpstreamStreamError::IdleTimeout(_))));
+    }
+
+    #[tokio::test]
+    async fn unlimited_stream_stop_still_calls_abort_upstream() {
+        use std::task::{Context, Poll, Wake, Waker};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("ephemeral listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept abort");
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"cancelled\":1}")
+                .await;
+            let _ = tx.send(());
+        });
+        let root = std::env::temp_dir().join(format!("unstrata-timeout-off-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data")).expect("test data");
+        let state = Arc::new(AppState::new(root.clone(), root.join("data")));
+        state.engine_owned.store(true, Ordering::Relaxed);
+        crate::api::set_external_mode(false);
+        let _port_guard = crate::engine::PortSlotGuard::acquire();
+        crate::engine::set_engine_port_for_tests(port);
+        let inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+            Box::pin(futures::stream::pending());
+        let mut body = Box::pin(crate::api::streamed_body_for_test(&state, inner, "off"));
+        struct NoopWake;
+        impl Wake for NoopWake {
+            fn wake(self: Arc<Self>) {}
+        }
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            hyper::body::Body::poll_frame(body.as_mut(), &mut cx),
+            Poll::Ready(Some(Ok(_)))
+        ));
+        assert!(matches!(
+            hyper::body::Body::poll_frame(body.as_mut(), &mut cx),
+            Poll::Pending
+        ));
+        state.cut_streams();
+        assert!(matches!(
+            hyper::body::Body::poll_frame(body.as_mut(), &mut cx),
+            Poll::Ready(Some(Ok(_)))
+        ));
+        let received = tokio::time::timeout(Duration::from_secs(2), rx).await;
+        assert!(received.is_ok(), "Stop did not call the local abort route");
+        server.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn abort_upstream_calls_the_local_abort_route() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("ephemeral listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept abort");
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"cancelled\":1}")
+                .await;
+            let _ = tx.send(());
+        });
+        let root = std::env::temp_dir().join(format!("unstrata-pass6-abort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data")).expect("test data");
+        let state = Arc::new(AppState::new(root.clone(), root.join("data")));
+        state.engine_owned.store(true, Ordering::Relaxed);
+        crate::api::set_external_mode(false);
+        let _port_guard = crate::engine::PortSlotGuard::acquire();
+        crate::engine::set_engine_port_for_tests(port);
+        let inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+            Box::pin(futures::stream::pending());
+        crate::api::abort_upstream(inner, &state);
+        let received = tokio::time::timeout(Duration::from_secs(2), rx).await;
+        assert!(received.is_ok(), "the local abort route was not called");
+        server.abort();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

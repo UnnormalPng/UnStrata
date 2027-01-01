@@ -511,6 +511,31 @@ pub fn purge_stale_update_temp(exe_dir: &Path) -> Vec<String> {
     lines
 }
 
+/// Self-relaunch needs the normal Windows loader baseline plus proxy configuration, but never the
+/// boot token, API keys, update overrides, or any other inherited secret. The PID handoff is argv only.
+fn updater_env_from_parent(
+    parent: &[(String, String)],
+    program: &Path,
+) -> Result<Vec<(String, String)>, String> {
+    crate::process_runner::updater_environment_from_parent(parent, program)
+}
+
+fn updater_child_env(program: &Path) -> Result<Vec<(String, String)>, String> {
+    let parent: Vec<(String, String)> = std::env::vars().collect();
+    updater_env_from_parent(&parent, program)
+}
+
+/// Both updater hops use this one builder so the inherited environment is always cleared first.
+fn build_updater_command(
+    program: &Path,
+    env: Vec<(String, String)>,
+    args: Vec<String>,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.env_clear().envs(env).args(args);
+    command
+}
+
 /// Pass 9B bucket 3: deliberately outside ProcessRunner; this replacement must outlive the exiting parent.
 /// Spawn the staged binary with `--replace-pid`: the new image waits for this process to exit, moves
 /// `unstrata.exe.new` over the old one and starts the canonical instance. A failure to spawn is
@@ -523,10 +548,15 @@ fn spawn_replacement(release_root: &Path) {
         return;
     }
     let pid = std::process::id();
-    match std::process::Command::new(&new_path)
-        .arg(format!("--replace-pid={pid}"))
-        .spawn()
-    {
+    let env = match updater_child_env(&new_path) {
+        Ok(env) => env,
+        Err(error) => {
+            note_apply_error(&format!("the replacement environment could not be filtered: {error}"));
+            return;
+        }
+    };
+    let mut command = build_updater_command(&new_path, env, vec![format!("--replace-pid={pid}")]);
+    match command.spawn() {
         Ok(_) => {}
         Err(e) => note_apply_error(&format!("the replacement image could not start: {e}")),
     }
@@ -569,7 +599,15 @@ pub fn await_and_replace(pid: u32, release_root: &Path) {
         eprintln!("[unstrata_v2] the staged binary could not be moved over the old one: {e}; this copy boots from the image it is");
         return;
     }
-    match std::process::Command::new(&canonical).spawn() {
+    let env = match updater_child_env(&canonical) {
+        Ok(env) => env,
+        Err(error) => {
+            eprintln!("[unstrata_v2] the canonical environment could not be filtered: {error}; this copy boots from the image it is");
+            return;
+        }
+    };
+    let mut command = build_updater_command(&canonical, env, Vec::new());
+    match command.spawn() {
         Ok(_) => std::process::exit(0),
         Err(e) => {
             eprintln!("[unstrata_v2] the canonical image could not start: {e}; this copy boots from the image it is");
@@ -580,6 +618,118 @@ pub fn await_and_replace(pid: u32, release_root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updater_env_filter_strips_secrets_and_preserves_required_variables() {
+        let parent = vec![
+            (String::from("UNSTRATA_V2_BOOT_TOKEN"), String::from("synthetic")),
+            (String::from("UNSTRATA_V2_V1_API_KEY"), String::from("synthetic")),
+            (String::from("OPENAI_API_KEY"), String::from("synthetic")),
+            (String::from("GITHUB_TOKEN"), String::from("synthetic")),
+            (String::from("MY_CUSTOM_SECRET"), String::from("synthetic")),
+            (String::from("PATH"), String::from("C:\\Windows\\System32")),
+            (String::from("SystemRoot"), String::from("C:\\Windows")),
+            (String::from("TEMP"), String::from("C:\\Temp")),
+            (String::from("HTTP_PROXY"), String::from("http://proxy.invalid")),
+            (String::from("https_proxy"), String::from("http://proxy.invalid")),
+            (String::from("NO_PROXY"), String::from("localhost")),
+            (String::from("UNRELATED"), String::from("discard")),
+        ];
+        let filtered = updater_env_from_parent(&parent, Path::new("C:\\Release\\unstrata.exe"))
+            .expect("filtered updater environment");
+        let keys: Vec<String> = filtered.iter().map(|(key, _)| key.to_ascii_uppercase()).collect();
+        for forbidden in [
+            "UNSTRATA_V2_BOOT_TOKEN",
+            "UNSTRATA_V2_V1_API_KEY",
+            "OPENAI_API_KEY",
+            "GITHUB_TOKEN",
+            "MY_CUSTOM_SECRET",
+            "UNRELATED",
+        ] {
+            assert!(!keys.iter().any(|key| key == forbidden), "{forbidden} leaked");
+        }
+        for required in ["PATH", "SYSTEMROOT", "TEMP", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"] {
+            assert!(keys.iter().any(|key| key == required), "{required} was stripped");
+        }
+    }
+
+    #[test]
+    fn updater_env_and_command_keep_only_safe_handoff_variables() {
+        let parent = vec![
+            (String::from("SYSTEMROOT"), String::from("C:\\Windows")),
+            (String::from("WINDIR"), String::from("C:\\Windows")),
+            (String::from("PATH"), String::from("C:\\Windows\\System32")),
+            (String::from("PATHEXT"), String::from(".EXE;.BAT")),
+            (String::from("COMSPEC"), String::from("C:\\Windows\\System32\\cmd.exe")),
+            (String::from("LOCALAPPDATA"), String::from("C:\\Users\\Test\\AppData\\Local")),
+            (String::from("APPDATA"), String::from("C:\\Users\\Test\\AppData\\Roaming")),
+            (String::from("USERPROFILE"), String::from("C:\\Users\\Test")),
+            (String::from("PROGRAMDATA"), String::from("C:\\ProgramData")),
+            (String::from("PROGRAMFILES"), String::from("C:\\Program Files")),
+            (String::from("PROGRAMFILES(X86)"), String::from("C:\\Program Files (x86)")),
+            (String::from("COMMONPROGRAMFILES"), String::from("C:\\Program Files\\Common Files")),
+            (String::from("COMMONPROGRAMFILES(X86)"), String::from("C:\\Program Files (x86)\\Common Files")),
+            (String::from("TEMP"), String::from("C:\\Temp")),
+            (String::from("TMP"), String::from("C:\\Temp")),
+            (String::from("SYSTEMDRIVE"), String::from("C:")),
+            (String::from("HOMEDRIVE"), String::from("C:")),
+            (String::from("HOMEPATH"), String::from("\\Users\\Test")),
+            (String::from("ALLUSERSPROFILE"), String::from("C:\\ProgramData")),
+            (String::from("HTTP_PROXY"), String::from("http://proxy.invalid")),
+            (String::from("HTTPS_PROXY"), String::from("https://proxy.invalid")),
+            (String::from("NO_PROXY"), String::from("localhost")),
+            (String::from("ALL_PROXY"), String::from("http://proxy.invalid")),
+            (String::from("WEBVIEW2_RUNTIME_DIR"), String::from("C:\\WebView2")),
+            (String::from("CUDA_VISIBLE_DEVICES"), String::from("0")),
+            (String::from("GGML_CUDA_ENABLE"), String::from("1")),
+            (String::from("GGML_VK_ENABLE"), String::from("1")),
+            (String::from("VULKAN_SDK"), String::from("C:\\Vulkan")),
+            (String::from("VK_ICD_FILENAMES"), String::from("C:\\vk_icd.json")),
+            (String::from("CUDA_API_TOKEN"), String::from("synthetic")),
+            (String::from("WEBVIEW2_API_KEY"), String::from("synthetic")),
+            (String::from("UNSTRATA_V2_BOOT_TOKEN"), String::from("synthetic")),
+            (String::from("LLAMA_ARG_API_KEY"), String::from("synthetic")),
+            (String::from("OPENAI_API_KEY"), String::from("synthetic")),
+            (String::from("UNRELATED"), String::from("discard")),
+        ];
+        let filtered = updater_env_from_parent(&parent, Path::new("C:\\Release\\unstrata.exe"))
+            .expect("valid Windows environment keys");
+        let keys: Vec<String> = filtered.iter().map(|(key, _)| key.to_ascii_uppercase()).collect();
+        for required in [
+            "SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "COMSPEC", "LOCALAPPDATA", "APPDATA",
+            "USERPROFILE", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+            "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "TEMP", "TMP", "SYSTEMDRIVE",
+            "HOMEDRIVE", "HOMEPATH", "ALLUSERSPROFILE", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+            "ALL_PROXY", "WEBVIEW2_RUNTIME_DIR", "CUDA_VISIBLE_DEVICES", "GGML_CUDA_ENABLE",
+            "GGML_VK_ENABLE", "VULKAN_SDK", "VK_ICD_FILENAMES",
+        ] {
+            assert!(keys.iter().any(|key| key == required), "{required} was stripped");
+        }
+        for forbidden in [
+            "CUDA_API_TOKEN", "WEBVIEW2_API_KEY", "UNSTRATA_V2_BOOT_TOKEN",
+            "LLAMA_ARG_API_KEY", "OPENAI_API_KEY", "UNRELATED",
+        ] {
+            assert!(!keys.iter().any(|key| key == forbidden), "{forbidden} leaked");
+        }
+        let command = build_updater_command(
+            Path::new("C:\\Release\\unstrata.exe"),
+            filtered,
+            vec![String::from("--replace-pid=42")],
+        );
+        let command_keys: Vec<String> = command
+            .get_envs()
+            .map(|(key, _)| key.to_string_lossy().into_owned().to_ascii_uppercase())
+            .collect();
+        for required in ["PATH", "SYSTEMROOT", "HTTP_PROXY", "CUDA_VISIBLE_DEVICES", "WEBVIEW2_RUNTIME_DIR"] {
+            assert!(command_keys.iter().any(|key| key == required), "command lost {required}");
+        }
+        for forbidden in ["CUDA_API_TOKEN", "WEBVIEW2_API_KEY", "UNSTRATA_V2_BOOT_TOKEN", "LLAMA_ARG_API_KEY"] {
+            assert!(!command_keys.iter().any(|key| key == forbidden), "command leaked {forbidden}");
+        }
+        assert_eq!(command.get_args().count(), 1);
+        assert_eq!(command.get_args().next().unwrap().to_string_lossy(), "--replace-pid=42");
+        // get_envs does not expose env_clear; both spawn sites use this shared builder.
+    }
 
     #[test]
     fn the_guard_refuses_every_path_that_is_not_a_clean_release_file() {

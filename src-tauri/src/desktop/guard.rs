@@ -29,13 +29,18 @@ pub const AUDIT_CAP: usize = 50usize;
 /// One audit line, clipped and stripped of control bytes: a label is text some app wrote, and a log line
 /// must not be able to carry a newline or an escape into the trail.
 pub const LINE_CAP_CHARS: usize = 200usize;
+/// A desktop turn is an exchange, not a process-wide permission. Expired entries are pruned before
+/// every gate, and the map has a hard cap so arbitrary caller IDs cannot grow it forever.
+pub const TURN_TTL_MS: u64 = 300_000;
+pub const TURN_MAP_CAP: usize = 128;
+pub const TURN_TTL: std::time::Duration = std::time::Duration::from_millis(TURN_TTL_MS);
 
 #[derive(Copy, Clone)]
 pub struct TurnState {
-    started_ms: u64,
+    started: std::time::Instant,
     user_asked: bool,
     untrusted_at_ms: Option<u64>,
-    nonce: u64,
+    nonce: Option<[u8; 32]>,
 }
 
 static AUDIT: Mutex<Vec<String>> = Mutex::new(Vec::<String>::new());
@@ -49,21 +54,35 @@ fn turn_key(session_id: &str, turn_id: &str) -> Option<(String, String)> {
     Some((session.to_string(), turn.to_string()))
 }
 
-/// A small mixing function for the nonce, so turns opened a millisecond apart still hand out different
-/// tokens.
-fn mix(value: u64) -> u64 {
-    let mut x = value;
-    x ^= x >> 30usize;
-    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9u64);
-    x ^= x >> 27usize;
-    x = x.wrapping_mul(0x94d4_bb24_db8f_c194u64);
-    x ^ (x >> 31usize)
+fn turn_is_current(started: std::time::Instant, now: std::time::Instant) -> bool {
+    now.checked_duration_since(started)
+        .map(|age| age <= TURN_TTL)
+        .unwrap_or(true)
+}
+
+/// Injectable clock helper: tests can advance an Instant without sleeping for the 300-second TTL.
+pub(crate) fn prune_turns_at(
+    turns: &mut std::collections::HashMap<(String, String), TurnState>,
+    now: std::time::Instant,
+) {
+    turns.retain(|_, turn| turn_is_current(turn.started, now));
+}
+
+fn prune_turns(turns: &mut std::collections::HashMap<(String, String), TurnState>) {
+    prune_turns_at(turns, std::time::Instant::now());
+}
+
+fn nonce_hex(nonce: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in nonce {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
 }
 
 /// Open a turn: the lockdown belongs to one exchange, so reading a page in this turn and clicking in the
-/// next are separate facts. The nonce is mixed from the turn's clock and how much has already been logged,
-/// so it changes every turn and only /api/desktop/status hands it out.
-pub fn note_user_turn(state: &crate::AppState, session_id: &str, turn_id: &str, text: &str, at_ms_value: u64) {
+/// next are separate facts. The nonce is 256 bits from the OS CSPRNG and only /api/desktop/status hands it out.
+pub fn note_user_turn(state: &crate::AppState, session_id: &str, turn_id: &str, text: &str, _at_ms_value: u64) {
     let Some(key) = turn_key(session_id, turn_id) else { return };
     let lowered = text.to_lowercase();
     let mut asked = false;
@@ -73,14 +92,18 @@ pub fn note_user_turn(state: &crate::AppState, session_id: &str, turn_id: &str, 
             break;
         }
     }
-    let logged = match AUDIT.lock() { Ok(slot) => slot.len(), Err(_) => 0usize };
-    let mut context_hash = at_ms_value ^ 0x9e37_79b9_7f4a_7c15u64;
-    for byte in session_id.bytes().chain(turn_id.bytes()) {
-        context_hash = (context_hash ^ byte as u64).wrapping_mul(0x100_0000_01b3);
-    }
-    let token = mix(context_hash) + logged as u64;
     let mut turns = match state.desktop_turns.lock() { Ok(guard) => guard, Err(_) => return };
-    turns.insert(key, TurnState { started_ms: at_ms_value, user_asked: asked, untrusted_at_ms: None, nonce: token });
+    prune_turns(&mut turns);
+    // Repeating the same turn in prepare_prompt is a continuation. It must not erase an untrusted
+    // stamp, refresh the nonce, or turn a prior refusal into an allow decision.
+    if turns.contains_key(&key) || turns.len() >= TURN_MAP_CAP {
+        return;
+    }
+    let mut nonce = [0u8; 32];
+    if !crate::api::os_random(&mut nonce) {
+        return; // Fail closed: never substitute time, PID, session, turn, or a counter for entropy.
+    }
+    turns.insert(key, TurnState { started: std::time::Instant::now(), user_asked: asked, untrusted_at_ms: None, nonce: Some(nonce) });
 }
 
 /// Note that this app fetched a page or read a document at this moment. WHY the stamp and not a flag: a
@@ -90,10 +113,11 @@ pub fn note_user_turn(state: &crate::AppState, session_id: &str, turn_id: &str, 
 pub fn note_untrusted_ingestion(state: &crate::AppState, session_id: &str, turn_id: &str, at_ms_value: u64) {
     let Some(key) = turn_key(session_id, turn_id) else { return };
     let mut turns = match state.desktop_turns.lock() { Ok(guard) => guard, Err(_) => return };
+    prune_turns(&mut turns);
     if let Some(turn) = turns.get_mut(&key) {
         let earlier = turn.untrusted_at_ms.unwrap_or(0u64);
         if turn.untrusted_at_ms.is_none() || at_ms_value < earlier {
-            *turn = TurnState { started_ms: turn.started_ms, user_asked: turn.user_asked, untrusted_at_ms: Some(at_ms_value), nonce: turn.nonce };
+            turn.untrusted_at_ms = Some(at_ms_value);
         }
     }
 }
@@ -103,7 +127,14 @@ pub fn note_untrusted_ingestion(state: &crate::AppState, session_id: &str, turn_
 pub fn confirmation(state: &crate::AppState, session_id: &str, turn_id: &str) -> String {
     let Some(key) = turn_key(session_id, turn_id) else { return String::new() };
     match state.desktop_turns.lock() {
-        Ok(turns) => turns.get(&key).map(|turn| format!("{:016x}", turn.nonce)).unwrap_or_default(),
+        Ok(mut turns) => {
+            prune_turns(&mut turns);
+            turns
+                .get(&key)
+                .and_then(|turn| turn.nonce)
+                .map(|nonce| nonce_hex(&nonce))
+                .unwrap_or_default()
+        }
         Err(_) => String::new(),
     }
 }
@@ -166,8 +197,23 @@ pub fn destructive_gate(state: &crate::AppState, session_id: &str, turn_id: &str
     if !hit {
         return None;
     }
-    let current = confirmation(state, session_id, turn_id);
-    if !current.is_empty() && token == current {
+    let Some(key) = turn_key(session_id, turn_id) else {
+        return Some("refused: no turn is open for this confirmation".to_string());
+    };
+    let mut turns = match state.desktop_turns.lock() {
+        Ok(turns) => turns,
+        Err(_) => return Some("refused: the turn guard is unavailable".to_string()),
+    };
+    prune_turns(&mut turns);
+    let Some(turn) = turns.get_mut(&key) else {
+        return Some("refused: no turn is open for this confirmation".to_string());
+    };
+    let Some(nonce) = turn.nonce else {
+        return Some("refused: this turn's confirmation token was already consumed or expired".to_string());
+    };
+    if crate::api::token_matches(token, &nonce_hex(&nonce)) {
+        // Removal while holding the same mutex makes consumption atomic and single-use.
+        turn.nonce = None;
         return None;
     }
     Some("refused: the label commits something outside the window; ask /api/desktop/status for this turn's token and echo it once the human has read the screen".to_string())
@@ -181,18 +227,21 @@ pub fn act_gate(state: &crate::AppState, session_id: &str, turn_id: &str, _now_m
     let Some(key) = turn_key(session_id, turn_id) else {
         return Some("refused: no session and turn are open, so nothing can be attributed to a request".to_string());
     };
-    match state.desktop_turns.lock() {
-        Ok(turns) => match turns.get(&key) {
-            Some(turn) => {
-                if turn.untrusted_at_ms.is_some() && !turn.user_asked {
-                    Some("refused: untrusted web or document text was read in this turn and the human never asked for desktop interaction; ask for it in a fresh turn".to_string())
-                } else {
-                    None
-                }
-            },
-            None => Some("refused: no turn is open, so nothing can be attributed to a request".to_string()),
+    let mut turns = match state.desktop_turns.lock() {
+        Ok(turns) => turns,
+        Err(_) => return Some("refused: the turn guard is unavailable, so the act is refused".to_string()),
+    };
+    // Monotonic Instant age, not a caller-supplied wall clock, bounds every pending turn.
+    prune_turns(&mut turns);
+    match turns.get(&key) {
+        Some(turn) => {
+            if turn.untrusted_at_ms.is_some() && !turn.user_asked {
+                Some("refused: untrusted web or document text was read in this turn and the human never asked for desktop interaction; ask for it in a fresh turn".to_string())
+            } else {
+                None
+            }
         },
-        Err(_) => Some("refused: the turn guard is unavailable, so the act is refused".to_string()),
+        None => Some("refused: no turn is open, so nothing can be attributed to a request".to_string()),
     }
 }
 
@@ -258,7 +307,48 @@ pub fn skill_import_guard(content: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::skill_import_guard;
+    use super::*;
+
+    #[test]
+    fn nonce_is_256_bit_single_use_and_distinct() {
+        let state = crate::AppState::new(std::env::temp_dir(), std::env::temp_dir());
+        note_user_turn(&state, "nonce-session", "turn-a", "click the desktop", 0);
+        let first = confirmation(&state, "nonce-session", "turn-a");
+        assert_eq!(first.len(), 64);
+        assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        note_user_turn(&state, "nonce-session", "turn-b", "click the desktop", 0);
+        let second = confirmation(&state, "nonce-session", "turn-b");
+        assert_ne!(first, second);
+        assert!(destructive_gate(&state, "nonce-session", "turn-a", "Delete permanently", &first).is_none());
+        assert!(confirmation(&state, "nonce-session", "turn-a").is_empty());
+        assert!(destructive_gate(&state, "nonce-session", "turn-a", "Delete permanently", &first).is_some());
+    }
+
+    #[test]
+    fn expired_turn_and_nonce_are_pruned_without_sleeping() {
+        let state = crate::AppState::new(std::env::temp_dir(), std::env::temp_dir());
+        note_user_turn(&state, "expiry-session", "turn", "click the desktop", 0);
+        let token = confirmation(&state, "expiry-session", "turn");
+        let started = std::time::Instant::now();
+        assert!(turn_is_current(started, started + TURN_TTL));
+        assert!(!turn_is_current(started, started + TURN_TTL + std::time::Duration::from_millis(1)));
+        {
+            let mut turns = state.desktop_turns.lock().expect("turn map");
+            prune_turns_at(&mut turns, std::time::Instant::now() + TURN_TTL + std::time::Duration::from_millis(1));
+            assert!(turns.is_empty());
+        }
+        assert!(destructive_gate(&state, "expiry-session", "turn", "Delete permanently", &token).is_some());
+    }
+
+    #[test]
+    fn turn_map_rejects_entries_beyond_cap() {
+        let state = crate::AppState::new(std::env::temp_dir(), std::env::temp_dir());
+        for index in 0..(TURN_MAP_CAP + 10) {
+            note_user_turn(&state, &format!("capacity-{index}"), "turn", "click the desktop", 0);
+        }
+        assert_eq!(state.desktop_turns.lock().expect("turn map").len(), TURN_MAP_CAP);
+        assert!(confirmation(&state, &format!("capacity-{TURN_MAP_CAP}"), "turn").is_empty());
+    }
 
     #[test]
     fn a_clean_skill_is_accepted_by_the_import_guard() {

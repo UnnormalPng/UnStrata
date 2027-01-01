@@ -1556,7 +1556,11 @@ pub(crate) fn channel_status(exe_dir: &Path, data_dir: &Path) -> Value {
         "vramMib": hardware::gpu_vram_mib(),
         // The channel the auto router would pick for a standard model on this machine, so the screen can
         // offer to install it before any model is loaded.
-        "defaultChannel": super::default_channel(hardware::cuda_available(), hardware::gpu_vram_mib())
+        "defaultChannel": super::default_channel_with_presence(
+            hardware::cuda_available(),
+            hardware::gpu_vram_mib(),
+            hardware::gpu_present(),
+        )
     })
 }
 
@@ -1702,6 +1706,10 @@ mod tests {
         assert_eq!(target_channel(&profile, false, 8192), "upstream-vulkan", "no CUDA but a GPU routes to upstream-vulkan");
         // A standard model with no GPU at all goes to upstream-cpu.
         assert_eq!(target_channel(&profile, false, 0), "upstream-cpu", "no GPU at all routes to upstream-cpu");
+        // Presence is independent of free room: a real adapter with no measured room still routes
+        // to Vulkan, while a proven absence of adapters routes to CPU.
+        assert_eq!(default_channel_with_presence(false, 0, true), "upstream-vulkan");
+        assert_eq!(default_channel_with_presence(false, 0, false), "upstream-cpu");
     }
 
     #[test]

@@ -155,6 +155,8 @@ pub use budget::{
 };
 
 pub(crate) use budget::{kv_ladder_for_gpu, round2, resident_arg, vram_after_reserve, DEFAULT_SPEC_DRAFT};
+// scan_model remains re-exported for test-only callers.
+#[allow(unused_imports)]
 pub use gguf::{weights_mode, weights_mode_of, scan_model, ModelScan, gguf_meta, gguf_meta_from_bytes, shard_group, quant_name_for_type, ple_inconsistency};
 
 #[cfg(test)]
@@ -426,6 +428,7 @@ pub fn set_engine_port_for_tests(port: u16) {
 pub fn running_for_test(data_dir: &Path) -> Running {
     Running {
         pid: 0,
+        port: 0,
         launch_generation: next_launch_generation(),
         load_epoch: load_generation(),
         launch_stop_epoch: current_launch_stop_epoch(),
@@ -553,9 +556,12 @@ pub const MAX_CONTEXT_CEILING: f64 = 1_048_576.0;
 /// The context ladder the screens offer. It is the engine's own ladder, not a binary one: 200 000
 /// and 384 000 are windows this engine serves, and a ladder of powers of two would skip them.
 pub const CONTEXT_LADDER: &[u64] = &[8_192, 32_768, 65_536, 131_072, 204_800, 262_144, 393_216, 524_288, 1_048_576];
-/// The context a launch carries when the run config names none: 32768 tokens. This is the safe
-/// default on a 32 GB machine - the KV window stays resident and the experts are served from RAM -
-/// while a 262144-token window pages the whole expert file from the drive on every prompt.
+/// The fallback context window when the run config names none: 262144 tokens.
+/// At or above 65536 tokens, the automatic resident KV slice is capped at 32768
+/// tokens unless a smaller explicit slice is requested; the remaining KV is
+/// charged to system RAM/commit. Weight and expert placement is separately
+/// bounded by measured VRAM and RAM, with file-backed data streamed from SSD/HDD
+/// when it does not fit in memory.
 pub const DEFAULT_CONTEXT_TOKENS: u64 = 262_144;
 /// From this context up, the launch streams its KV instead of holding every token resident: the
 /// resident window drops to [`KV_RESIDENT_AUTO_TOKENS`] unless the person asked for a smaller one.
@@ -636,6 +642,9 @@ fn new_launch_stop_token() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
 /// opens in and the state it returns to on close.
 pub struct Running {
     pub pid: u32,
+    /// The immutable loopback port bound for this launch. Readiness probes never read the mutable
+    /// process-wide port slot after the launch has started.
+    pub port: u16,
     /// Monotonic lifecycle generation captured by this launch's readiness watcher.
     pub launch_generation: u64,
     /// Load epoch this Running value belongs to. A fresh launch advances it; an old Running value
@@ -1228,27 +1237,111 @@ pub fn set_engine_route(data_dir: &Path, mode: &str, channel: Option<&str>, cust
         .map(|_| serde_json::json!({ "ok": true, "mode": mode, "channel": channel.unwrap_or("") }))
 }
 
+fn unresolved_model_profile_response(model: &str, profile: &gguf::ModelProfile) -> Value {
+    let effective_thinking_level = matcher::resolve_thinking_level(
+        &profile.thinking_kind,
+        &profile.thinking_levels,
+        0,
+    );
+    let effective_thinking_budget = effective_thinking_level
+        .as_ref()
+        .map(|level| matcher::resolve_thinking_budget(0, level))
+        .unwrap_or(0);
+    let effective_loop_passes = matcher::resolve_loop_passes(
+        &profile.loop_kind,
+        0,
+        profile.loop_fixed,
+        profile.loop_passes_max,
+    );
+    let effective_loop_kv_mode = matcher::resolve_loop_kv_mode(&profile.loop_kind, None);
+    let effective_kv_layers = budget::effective_kv_layers(
+        profile.total_layers,
+        profile.loop_start,
+        profile.loop_end,
+        effective_loop_passes,
+        effective_loop_kv_mode,
+    );
+    let thinking_active = effective_thinking_level
+        .as_ref()
+        .map(|level| level != "off" && level != "none")
+        .unwrap_or(false);
+    let auto_sampling = matcher::auto_sampling_defaults(thinking_active);
+    let target_channel = target_channel_with_presence(profile, false, 0, false);
+    let pack_profile = serde_json::json!({
+        "ok": true,
+        "model": model,
+        "profile": {},
+        "engineId": "auto",
+        "pinnedVersion": "",
+        "enginePath": "",
+        "capabilities": null,
+        "modelVision": false,
+        "visionSupported": false,
+        "flashAttnSupported": false,
+        "mtpSupported": profile.has_mtp,
+    });
+    serde_json::json!({
+        "ok": true,
+        "packProfile": pack_profile,
+        "arch": profile.arch.clone(),
+        "quant": profile.quant.clone(),
+        "has_mtp": profile.has_mtp,
+        "has_ple": profile.has_ple,
+        "moe": profile.has_experts,
+        "family": profile.family.clone(),
+        "sizeClass": profile.size_class.clone(),
+        "parameterCount": profile.parameter_count,
+        "thinkingKind": profile.thinking_kind.clone(),
+        "thinkingLevels": profile.thinking_levels.clone(),
+        "thinkingSupported": profile.thinking_kind != "none",
+        "autoSampling": auto_sampling,
+        "profileSampling": serde_json::json!({}),
+        "loopKind": profile.loop_kind.clone(),
+        "loopFixed": profile.loop_fixed,
+        "loopPassesMax": profile.loop_passes_max,
+        "targetChannel": target_channel,
+        "effectiveThinkingLevel": effective_thinking_level,
+        "effectiveThinkingBudget": effective_thinking_budget,
+        "effectiveLoopPasses": effective_loop_passes,
+        "effectiveLoopKvMode": effective_loop_kv_mode,
+        "effectiveKvLayers": effective_kv_layers,
+    })
+}
+
 /// The profile of one model and the channel the router would pick for it. This is the read side of the
 /// Models screen's routing reason: the architecture and quant name, whether it carries an MTP head or a
 /// PLE tensor, and the target channel for this machine's GPU. It never loads weights or starts anything.
 pub fn model_profile_view(exe_dir: &Path, data_dir: &Path, model: &str) -> Value {
-    // The screen names the pack by catalog id, by the path it prints, or by an absolute path; resolve
-    // every form against this release's own scan before inspecting, so a stem that is not a file on
-    // disk still points at the right weights. A name with no file falls back to the raw input, which
-    // then answers as "could not read" rather than as a mystery path.
-    let resolved = crate::compat::resolve_weights(exe_dir, data_dir, model);
-    let path = match &resolved {
-        Some(found) => Path::new(found),
-        None => Path::new(model),
+    // Validate raw input before resolve_weights can touch the filesystem. Trimming is allowed for
+    // clean names, but empty input and ASCII control characters are always refused.
+    let trimmed = model.trim();
+    if trimmed.is_empty() || model.chars().any(|ch| ch.is_ascii_control()) {
+        return serde_json::json!({ "ok": false, "note": "invalid model path" });
+    }
+    if crate::path_gate::validate_shape(trimmed).is_err() {
+        return serde_json::json!({ "ok": false, "note": "invalid model path" });
+    }
+    let resolved = resolve_launch_model_path(exe_dir, data_dir, trimmed);
+    let profile = match resolved.as_deref() {
+        Some(found) => {
+            let roots = found.parent().map(|parent| vec![parent.to_path_buf()]).unwrap_or_default();
+            gguf::model_profile_with_validator(found, |candidate| {
+                confined_model_candidate(&roots, data_dir, candidate)
+            })
+        }
+        None => gguf::model_profile_from_filename_only(trimmed),
     };
-    match gguf::model_profile(path) {
+    match profile {
         Some(profile) => {
+            if resolved.is_none() {
+                return unresolved_model_profile_response(trimmed, &profile);
+            }
             // The effective values are resolved per model from the stored global preferences, never
             // written back: opening a smaller model decides what to run for this one without touching
             // the file. The preference rank is read as a number (0..5); a missing or non-numeric value
             // falls back to 0 (no reasoning), which is the safe default.
             let prefs = read_json(&data_dir.join("ui_prefs.json"));
-            let profile_reasoning = packs::profile_for_model(data_dir, model);
+            let profile_reasoning = packs::profile_for_model(data_dir, trimmed);
             let preferred_rank = match profile_reasoning.get("reasoning").and_then(Value::as_str) {
                 Some("low") => 1,
                 Some("high") => 5,
@@ -1284,7 +1377,7 @@ pub fn model_profile_view(exe_dir: &Path, data_dir: &Path, model: &str) -> Value
 
             serde_json::json!({
                 "ok": true,
-                "packProfile": packs::profile_view(data_dir, exe_dir, model),
+                "packProfile": packs::profile_view(data_dir, exe_dir, trimmed),
                 "arch": profile.arch,
                 "quant": profile.quant,
                 "has_mtp": profile.has_mtp,
@@ -1313,11 +1406,19 @@ pub fn model_profile_view(exe_dir: &Path, data_dir: &Path, model: &str) -> Value
                 // never invented here. RUN SETTINGS reads this next to `autoSampling` as the honest
                 // AUTO reset state: what the weights' own config asks for, then what Auto would
                 // apply on top.
-                "profileSampling": model_sampling_defaults(&path.display().to_string()),
+                "profileSampling": match resolved.as_deref() {
+                    Some(found) => model_sampling_defaults(&found.display().to_string()),
+                    None => serde_json::json!({}),
+                },
                 "loopKind": profile.loop_kind,
                 "loopFixed": profile.loop_fixed,
                 "loopPassesMax": profile.loop_passes_max,
-                "targetChannel": target_channel(&profile, hardware::cuda_available(), hardware::gpu_vram_mib()),
+                "targetChannel": target_channel_with_presence(
+                    &profile,
+                    hardware::cuda_available(),
+                    hardware::gpu_vram_mib(),
+                    hardware::gpu_present(),
+                ),
                 "effectiveThinkingLevel": effective_thinking_level,
                 "effectiveThinkingBudget": effective_thinking_budget,
                 "effectiveLoopPasses": effective_loop_passes,
@@ -1363,17 +1464,39 @@ pub fn target_channel(profile: &gguf::ModelProfile, cuda_available: bool, vram_m
     default_channel(cuda_available, vram_mib)
 }
 
+pub fn target_channel_with_presence(
+    profile: &gguf::ModelProfile,
+    cuda_available: bool,
+    vram_mib: u64,
+    gpu_present: bool,
+) -> &'static str {
+    if gpu_present == (vram_mib > 0) {
+        return target_channel(profile, cuda_available, vram_mib);
+    }
+    if profile.quant == "PTQ1_0" || profile.quant == "PQ2_0" || profile.has_mtp {
+        return "prism-ml";
+    }
+    default_channel_with_presence(cuda_available, vram_mib, gpu_present)
+}
+
 /// The channel the router picks for a standard (non-PrismML) model, from the GPU the machine has: CUDA
 /// when a CUDA card is present, else Vulkan when there is any GPU, else CPU. The two hardware facts are
 /// parameters so the decision can be pinned by a unit test without a card in the machine. The same answer
 /// the Models screen shows as the install target when no model is loaded yet.
 pub fn default_channel(cuda_available: bool, vram_mib: u64) -> &'static str {
-    // No CUDA card. A GPU with VRAM (AMD, Intel, or a non-NVIDIA NVIDIA) takes the Vulkan channel; a
-    // CPU-only machine takes the CPU channel. The VRAM figure is the proxy for "there is a usable GPU" -
-    // a machine with no card at all reports zero.
+    default_channel_with_presence(cuda_available, vram_mib, vram_mib > 0)
+}
+
+pub fn default_channel_with_presence(
+    cuda_available: bool,
+    vram_mib: u64,
+    gpu_present: bool,
+) -> &'static str {
+    // CUDA is preferred when NVML proves an NVIDIA device. Otherwise any hardware adapter takes
+    // Vulkan, even when its free room is zero; only a proven absence of adapters takes CPU.
     if cuda_available {
         "upstream-cuda"
-    } else if vram_mib > 0 {
+    } else if gpu_present || vram_mib > 0 {
         "upstream-vulkan"
     } else {
         "upstream-cpu"
@@ -1381,15 +1504,33 @@ pub fn default_channel(cuda_available: bool, vram_mib: u64) -> &'static str {
 }
 
 /// The channel the auto route wants for this launch: the router's answer for the named model, or the
-/// first installed channel (falling to `upstream-cuda`) when there is no model to profile. This is the
-/// target the resolver then checks against what is actually on disk.
-fn auto_target_channel(exe_dir: &Path, model: Option<&Path>) -> &'static str {
+/// first installed channel when there is no model to profile. If no channel is installed, the
+/// hardware-aware default is used instead of a developer-rig CUDA assumption.
+fn auto_target_channel(exe_dir: &Path, data_dir: &Path, model: Option<&Path>) -> &'static str {
     match model {
-        Some(m) => match gguf::model_profile(m) {
-            Some(profile) => target_channel(&profile, hardware::cuda_available(), hardware::gpu_vram_mib()),
-            None => "upstream-cuda",
-        },
-        None => first_installed_channel(exe_dir).unwrap_or("upstream-cuda"),
+        Some(m) => {
+            let fallback_profile = gguf::model_profile_from_filename_only(m.to_string_lossy().as_ref());
+            let fallback_channel = match fallback_profile {
+                Some(profile) => target_channel_with_presence(&profile, false, 0, false),
+                None => default_launch_channel(),
+            };
+            let Some(parent) = m.parent() else {
+                return fallback_channel;
+            };
+            let roots = vec![parent.to_path_buf()];
+            match gguf::model_profile_with_validator(m, |candidate| {
+                confined_model_candidate(&roots, data_dir, candidate)
+            }) {
+                Some(profile) => target_channel_with_presence(
+                    &profile,
+                    hardware::cuda_available(),
+                    hardware::gpu_vram_mib(),
+                    hardware::gpu_present(),
+                ),
+                None => fallback_channel,
+            }
+        }
+        None => first_installed_channel(exe_dir).unwrap_or_else(default_launch_channel),
     }
 }
 
@@ -1407,7 +1548,7 @@ pub fn resolve_llama_server(exe_dir: &Path, data_dir: &Path, model: Option<&Path
             None => legacy_engine_exe(exe_dir),
         }
     } else {
-        let target = auto_target_channel(exe_dir, model);
+        let target = auto_target_channel(exe_dir, data_dir, model);
         channel_exe(exe_dir, target)
             .or(legacy_engine_exe(exe_dir))
             .or_else(|| installed_channels(exe_dir).into_iter().map(|c| channel_exe(exe_dir, &c)).find_map(|o| o))
@@ -2167,9 +2308,15 @@ fn remove_arg(args: &mut Vec<Value>, flag: &str) {
    legacy key this layer does not know is ignored, never fatal.
    ============================================================================ */
 
-/// The default llama.cpp channel: the first channel the router names, and the
-/// channel a legacy `legacy` config migrates to when no channel was ever chosen.
-pub const DEFAULT_LAUNCH_CHANNEL: &str = "upstream-cuda";
+/// The default channel is chosen from measured hardware, never from a developer's CUDA rig.
+/// Explicit channel choices still win in `launch_channel`.
+pub fn default_launch_channel() -> &'static str {
+    default_channel_with_presence(
+        hardware::cuda_available(),
+        hardware::gpu_vram_mib(),
+        hardware::gpu_present(),
+    )
+}
 
 /// The llama.cpp cache types a legacy Legacy `--kv` format stands for, as a
 /// (K, V) pair. `k8v4` splits the way its name says: 8-bit keys, 4-bit values.
@@ -2193,12 +2340,10 @@ pub fn channel_is_known(cfg: &Value) -> bool {
 /// The channel this config raises on: its own `channel` when it names a known one,
 /// the default llama.cpp channel otherwise. One reader for every door.
 pub fn launch_channel<'a>(cfg: &'a Value) -> &'a str {
-    let named = cfg["channel"].as_str().unwrap_or(DEFAULT_LAUNCH_CHANNEL);
-    if ENGINE_CHANNELS.contains(&named) {
-        named
-    } else {
-        DEFAULT_LAUNCH_CHANNEL
+    if let Some(named) = cfg["channel"].as_str().filter(|named| ENGINE_CHANNELS.contains(named)) {
+        return named;
     }
+    default_launch_channel()
 }
 
 /// The extra arguments a run config carries, as a flat list: every flag that is
@@ -2530,13 +2675,13 @@ pub async fn port_open_async(port: u16) -> bool {
 
 /// A managed engine is Running only when its tracked pid is alive AND that pid owns the listener.
 /// A bare open port is never enough: another process may have taken the loopback port.
-pub fn port_owned_by_pid(pid: u32) -> bool {
+pub fn port_owned_by_pid(pid: u32, port: u16) -> bool {
     if !process_alive(pid) {
         return false;
     }
     #[cfg(windows)]
     {
-        match crate::win::listen_pids_on_port(engine_port()) {
+        match crate::win::listen_pids_on_port(port) {
             Ok(rows) => rows.iter().any(|(_, owner)| *owner == pid),
             Err(_) => false,
         }
@@ -2659,16 +2804,24 @@ pub fn reap_owned_strays(exe_dir: &Path, data_dir: &Path) -> Vec<String> {
         let Some(pid) = record["pid"].as_u64().and_then(|value| u32::try_from(value).ok()) else {
             continue;
         };
+        let Some(process) = crate::win::open_process_handle(pid) else {
+            continue;
+        };
+        let Some((created, image)) = process.identity() else {
+            continue;
+        };
         let facts = OrphanProcessFacts {
-            active: crate::win::process_still_active(pid),
-            created: crate::win::process_creation_time(pid),
-            image: crate::win::process_image_name(pid),
+            active: process.active(),
+            created: Some(created),
+            image: Some(image),
             job_member: crate::win::child_in_job(pid),
         };
         if !verified_orphan_ownership(&record, file_port, &root, pid, me, &ancestors, facts) {
             continue;
         }
-        if crate::win::terminate_process(pid) {
+        // Terminate the same process object that supplied the identity facts. A reused PID cannot
+        // turn this into a kill of an unrelated process.
+        if process.terminate() {
             ended.push(format!("llama-server pid {pid}: ended from a validated sidecar"));
         } else {
             ended.push(format!("llama-server pid {pid}: could not be ended (left alone)"));
@@ -2879,6 +3032,8 @@ pub fn vision_file(model: &str) -> Option<PathBuf> {
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_lowercase();
+    let roots = vec![folder.to_path_buf()];
+    let data_dir = Path::new("");
     // HOTFIX: universal pairing. A folder may hold several projectors - a quant-specific one and
     // the repository's universal `mmproj-BF16.gguf` / `mmproj-F16.gguf`. The rank decides which
     // pairs with THESE weights: a projector that names the weights' own quant first, then the
@@ -2890,7 +3045,16 @@ pub fn vision_file(model: &str) -> Option<PathBuf> {
     for entry in std::fs::read_dir(folder).ok()? {
         let path = entry.ok()?.path();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
-        if !(name.contains("mmproj") && name.ends_with(".gguf") && path.is_file()) {
+        if !name.contains("mmproj") || !name.ends_with(".gguf") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return None;
+        };
+        if reparse_metadata(&meta) || !meta.is_file() {
+            continue;
+        }
+        if confined_model_candidate(&roots, data_dir, &path).is_none() {
             continue;
         }
         let quant_tagged = quant_in_name(&model_name).is_some_and(|q| name.contains(&q));
@@ -3352,7 +3516,9 @@ fn start_llama_server(exe_dir: &Path, data_dir: &Path, model: Option<&str>) -> R
         // Unreachable: the service branch above returned for every None.
         return Err(String::from("start_llama_server: the weights path was reached with no model named"));
     };
-    let model_path = PathBuf::from(resolve_launch_path(raw, exe_dir));
+    let Some(model_path) = resolve_launch_model_path(exe_dir, data_dir, raw) else {
+        return Err(format!("the weights file {} is not on disk or is not allowed", raw));
+    };
     if !model_path.is_file() {
         return Err(format!("the weights file {} is not on disk", model_path.display()));
     }
@@ -3391,7 +3557,18 @@ fn start_llama_server(exe_dir: &Path, data_dir: &Path, model: Option<&str>) -> R
     if !is_ascii_path(&model_path) && capabilities.as_ref().map_or(true, |caps| caps.needs_non_ascii_path_warning()) {
         crate::log(data_dir, "llama-server weights path: non-ASCII path with an older or unknown engine build; the 8.3 ASCII fallback remains required for argv safety\n");
     }
-    let scan = scan_model(&model_path);
+    let scan_roots = match model_path.parent() {
+        Some(parent) => vec![parent.to_path_buf()],
+        None => return Err(String::from("the weights file has no parent directory")),
+    };
+    let scan = gguf::scan_model_with_validator(&model_path, |candidate| {
+        confined_model_candidate(&scan_roots, data_dir, candidate)
+    });
+    if scan.is_none() && gguf::shard_group_with_validator(&model_path, |candidate| {
+        confined_model_candidate(&scan_roots, data_dir, candidate)
+    }).is_none() {
+        return Err(String::from("the weights shard group failed confinement validation"));
+    }
     // A weights file that declares per-layer embeddings but carries no PLE tensor is a broken
     // export: refused here with its reason, never spawned to die mid-load with a bare tensor error.
     if let Some(problem) = scan.as_ref().and_then(gguf::ple_inconsistency) {
@@ -3434,7 +3611,7 @@ fn start_llama_server(exe_dir: &Path, data_dir: &Path, model: Option<&str>) -> R
     // Stage 9.7b: the clean-shape keys are the person's own numbers. Each one the config names
     // rides the plan ahead of the auto-tuned decision; each one the config leaves silent keeps
     // the auto decision exactly as it was.
-    let overrides = LaunchOverrides {
+    let mut overrides = LaunchOverrides {
         threads: cfg.get("threads").and_then(Value::as_u64),
         flash_attn: cfg.get("flash_attn").and_then(Value::as_str).map(String::from),
         batch_size: cfg.get("batch_size").and_then(Value::as_u64),
@@ -3463,7 +3640,13 @@ fn start_llama_server(exe_dir: &Path, data_dir: &Path, model: Option<&str>) -> R
         build_number: packs::cached_capabilities_for_path(data_dir, &engine)
             .and_then(|caps| caps.build_number)
             .map(|n| n as u64),
+        gpu_present: None,
+        vram_total_mib: None,
     };
+    // Probe once for routing and pass both facts into the pure planner. A zero free-room value
+    // therefore cannot be mistaken for the absence of a GPU.
+    overrides.gpu_present = Some(hardware::gpu_present());
+    overrides.vram_total_mib = Some(vram_total);
     let explicit_none = overrides.load_mode.as_deref().is_some_and(|mode| mode.eq_ignore_ascii_case("none"))
         || custom_none_requested;
     // The KV type, folded from the config's own `--kv` word into the spelling llama.cpp lists.
@@ -3601,7 +3784,7 @@ fn start_llama_server(exe_dir: &Path, data_dir: &Path, model: Option<&str>) -> R
     // prompt cache retain their own slots. This keeps the existing guard signature and its
     // guard-before-spawn wiring while making post-planner overrides visible to it.
     let cache_ram_mib = direct_commit::final_cache_ram_mib(&args, plan.cache_ram_mib)?;
-    let kv_shape = gguf::shard_group(&model_path)
+    let kv_shape = shard_group(&model_path)
         .first()
         .and_then(|path| gguf::gguf_meta(path))
         .or_else(|| gguf::gguf_meta(&model_path));
@@ -3741,7 +3924,10 @@ pub fn auto_ladder_ceiling(exe_dir: &Path, data_dir: &Path, active_model: Option
         .map(|(_, c)| c)
         .unwrap_or_else(default_launch_config);
     let base_cfg = packs::apply_profile_to_config(data_dir, model, disk_cfg);
-    clamp_ladder_ceiling(ceiling, kv_plan(&base_cfg, model).trained_context)
+    let trained_ctx = resolve_launch_model_path(exe_dir, data_dir, model)
+        .map(|path| kv_plan(&base_cfg, path.to_string_lossy().as_ref()).trained_context)
+        .unwrap_or(0);
+    clamp_ladder_ceiling(ceiling, trained_ctx)
 }
 
 pub fn auto_ladder_status(exe_dir: &Path, data_dir: &Path, active_model: Option<&str>) -> Value {
@@ -3763,7 +3949,10 @@ pub fn auto_ladder_status(exe_dir: &Path, data_dir: &Path, active_model: Option<
         Some(m) => ephemeral_ladder_ctx_for(m),
         None => None,
     };
-    let trained_ctx = model_opt.map(|m| kv_plan(&base_cfg, m).trained_context).unwrap_or(0);
+    let trained_ctx = model_opt
+        .and_then(|m| resolve_launch_model_path(exe_dir, data_dir, m))
+        .map(|path| kv_plan(&base_cfg, path.to_string_lossy().as_ref()).trained_context)
+        .unwrap_or(0);
     let active_ctx = eph.unwrap_or(base_ctx);
     let rt = AUTO_LADDER_RUNTIME.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let elapsed_ms = if rt.phase != "idle" && rt.started_ms > 0 {
@@ -4618,6 +4807,13 @@ pub(crate) fn append_custom_args(args: &mut Vec<String>, notes: &mut Vec<String>
                 .map(String::from)
         };
         let step = if value.is_some() { 2 } else { 1 };
+        // Raw KV, tensor and GPU-layer spellings are planner-owned. Reject them here, including
+        // hand-edited configs, so they cannot append a conflicting value after planning.
+        if planner_owned_flag(flag) {
+            notes.push(format!("{flag}: planner-owned launch vocabulary; use the clean-shape override instead"));
+            i += step;
+            continue;
+        }
         // The B1 launch-time filter: the draft-model words are planner-owned launch vocabulary.
         // LOCKED_FLAGS refuses the two long spellings at the config door, but a hand-edited
         // engine_config.json never passes the door - so the merge point refuses all three
@@ -5058,6 +5254,9 @@ fn finish_engine_raise(
     }
     Ok(Running {
         pid,
+        port: arg_value(args, &["--port"])
+            .and_then(|value| value.parse::<u16>().ok())
+            .unwrap_or_else(engine_port),
         launch_generation: next_launch_generation(),
         load_epoch: load_generation(),
         launch_stop_epoch: current_launch_stop_epoch(),
@@ -5144,6 +5343,7 @@ fn start_mock(exe_dir: &Path, data_dir: &Path, cfg: &Value) -> Result<Running, S
         // The mock lives in this process: the pid is ours, and the job is empty. Closing it ends
         // nothing but keeps the `Running` contract - every door reads the same fields.
         pid: std::process::id(),
+        port,
         launch_generation: next_launch_generation(),
         load_epoch: load_generation(),
         launch_stop_epoch: current_launch_stop_epoch(),
@@ -5205,7 +5405,13 @@ fn start_with_model_inner(exe_dir: &Path, data_dir: &Path, model: Option<&str>) 
                     .map(|(_, cfg)| (weights_at_start_in(&cfg), resolved_model_path(&cfg, exe_dir)))
                     .unwrap_or((false, None));
                 match named {
-                    Some(p) if auto_load && Path::new(&p).is_file() => start_llama_server(exe_dir, data_dir, Some(&p)),
+                    Some(p) if auto_load => {
+                        if resolve_launch_model_path(exe_dir, data_dir, &p).is_some() {
+                            start_llama_server(exe_dir, data_dir, Some(&p))
+                        } else {
+                            start_llama_server(exe_dir, data_dir, None)
+                        }
+                    }
                     _ => start_llama_server(exe_dir, data_dir, None),
                 }
             }
@@ -5591,6 +5797,19 @@ pub const LOCKED_FLAGS: &[&str] = &[
 /// `append_custom_args` reads it, and the spec planner's own mutual-exclusion guard
 /// (`plan::spec::names_external_draft`) reads the argv for the same words.
 pub const PLANNER_DRAFT_FLAGS: [&str; 3] = ["-md", "--model-draft", "--spec-draft-model"];
+/// KV cache, tensor placement and GPU-layer controls are decided by the planner. Clean-shape
+/// `LaunchOverrides` values are supported; raw custom spellings must not append a second value.
+pub const PLANNER_OWNED_FLAGS: &[&str] = &[
+    "--cache-type-k", "-ctk", "--cache-type-v", "-ctv",
+    "--override-tensor", "-ot", "-ngl", "--n-gpu-layers", "--gpu-layers",
+];
+
+fn planner_owned_flag(flag: &str) -> bool {
+    let base = flag.split('=').next().unwrap_or(flag);
+    let normalized = base.replace('_', "-").to_ascii_lowercase();
+    PLANNER_OWNED_FLAGS.iter().any(|owned| owned.eq_ignore_ascii_case(&normalized))
+}
+
 /// The short flags the Manual-flags door may carry: every one is a scheduling or fit switch the
 /// engine documents, and none is a routing, weights or safety word. A short flag outside this list
 /// is refused at the door and noted at the launch, never passed raw; the pinned safety words
@@ -5630,6 +5849,7 @@ pub(crate) fn custom_flag_forbidden(flag: &str) -> bool {
     let base = flag.split('=').next().unwrap_or(flag);
     let normalized = base.replace('_', "-").to_ascii_lowercase();
     plan::is_cache_disk_flag(flag)
+        || planner_owned_flag(flag)
         || normalized == "-md"
         || normalized == "--cache-disk"
         || LOCKED_FLAGS.iter().any(|locked| locked.eq_ignore_ascii_case(&normalized))
@@ -5913,57 +6133,300 @@ pub fn model_preset_save(data_dir: &Path, model: &str, set: &Value) -> Result<Va
     Ok(serde_json::json!({ "ok": true, "model": model, "set": set }))
 }
 
+fn has_ascii_drive_prefix(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn strip_local_verbatim_disk_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        if has_ascii_drive_prefix(rest) && rest.len() > 2 && matches!(rest.as_bytes()[2], b'\\' | b'/') {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn confined_gguf(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
+}
+
+fn reparse_metadata(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Component keys are used only for matching a declared root to a candidate. In particular, this
+/// is not a string starts_with: `models_evil` cannot be mistaken for `models`.
+fn normalized_component_parts(path: &Path) -> Vec<(String, std::ffi::OsString)> {
+    let path = strip_local_verbatim_disk_prefix(path);
+    path.components()
+        .filter_map(|component| {
+            let raw = component.as_os_str().to_os_string();
+            match component {
+                std::path::Component::Prefix(prefix) => Some((
+                    prefix.as_os_str().to_string_lossy().to_ascii_lowercase(),
+                    raw,
+                )),
+                std::path::Component::RootDir => Some((std::path::MAIN_SEPARATOR.to_string(), raw)),
+                std::path::Component::CurDir => None,
+                std::path::Component::ParentDir => Some((String::from(".."), raw)),
+                std::path::Component::Normal(name) => {
+                    let text = name.to_string_lossy().to_string();
+                    let key = if cfg!(target_os = "windows") { text.to_ascii_lowercase() } else { text };
+                    Some((key, raw))
+                }
+            }
+        })
+        .collect()
+}
+
+/// Reject links below the declared root, while deliberately skipping the root itself. Thus a
+/// declared Release\\models junction is allowed, but a junction inside that store is not.
+fn inner_reparse_in_tail(root: &Path, candidate: &Path) -> bool {
+    let candidate = if candidate.is_absolute() || has_ascii_drive_prefix(&candidate.to_string_lossy()) {
+        candidate.to_path_buf()
+    } else {
+        root.join(candidate)
+    };
+    let root_parts = normalized_component_parts(root);
+    let candidate_parts = normalized_component_parts(&candidate);
+    let root_keys: Vec<String> = root_parts.iter().map(|(key, _)| key.clone()).collect();
+    let candidate_keys: Vec<String> = candidate_parts.iter().map(|(key, _)| key.clone()).collect();
+    let matches_root = candidate_keys.len() >= root_keys.len()
+        && candidate_keys[..root_keys.len()] == root_keys[..];
+    if !matches_root {
+        // A candidate may use the canonical target spelling rather than the declared junction
+        // spelling. Inspect that root too, otherwise an inner link can bypass the raw-root check.
+        if let Ok(canonical) = std::fs::canonicalize(root) {
+            if canonical != root {
+                return inner_reparse_in_tail(&canonical, &candidate);
+            }
+        }
+        return false;
+    }
+    if candidate_keys.len() == root_keys.len() {
+        return false;
+    }
+    let mut current = root.to_path_buf();
+    for (key, name) in candidate_parts[root_parts.len()..].iter() {
+        if key == ".." {
+            return true;
+        }
+        current.push(name);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if reparse_metadata(&meta) => return true,
+            Ok(_) => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+/// Build the validation roots once. Declared roots stay in the list alongside their canonical
+/// targets so both spellings through a root-level junction remain valid.
+pub(crate) fn confined_model_roots(exe_dir: &Path, data_dir: &Path, declared: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for root in declared {
+        if !roots.contains(root) {
+            roots.push(root.clone());
+        }
+    }
+    for root in [exe_dir.join("models"), data_dir.join("models")] {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    let canonical: Vec<PathBuf> = roots.iter().filter_map(|root| std::fs::canonicalize(root).ok()).collect();
+    for root in canonical {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    roots
+}
+
+/// Resolve one candidate through PathGate, then check regular-file status only after the gate has
+/// succeeded. Only a local verbatim disk prefix is stripped; UNC and device spellings stay rejected.
+pub(crate) fn confined_model_candidate(roots: &[PathBuf], data_dir: &Path, candidate: &Path) -> Option<PathBuf> {
+    if !confined_gguf(candidate) {
+        return None;
+    }
+    let plain = strip_local_verbatim_disk_prefix(candidate);
+    let raw = plain.to_str()?;
+    for root in roots {
+        let gate = crate::path_gate::PathGate::new(root, crate::path_gate::Scope::Model).with_data_dir(data_dir);
+        if let Ok(resolved) = gate.resolve(raw, crate::path_gate::AccessMode::Read) {
+            if inner_reparse_in_tail(root, &plain) {
+                continue;
+            }
+            if confined_gguf(&resolved) && resolved.is_file() {
+                return Some(resolved);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a model for launch or profiling without probing an unsafe raw path.
+/// Declared roots are tried first. An absolute external picker path is allowed only when its
+/// parent directory can validate the main file and all sibling shards.
+pub(crate) fn resolve_launch_model_path(exe_dir: &Path, data_dir: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || raw.chars().any(|ch| ch.is_ascii_control()) {
+        return None;
+    }
+    if crate::path_gate::validate_shape(trimmed).is_err() {
+        return None;
+    }
+    let lexical = resolve_launch_path(trimmed, exe_dir);
+    let found = crate::compat::resolve_weights(exe_dir, data_dir, &lexical)?;
+    let found_lexical = resolve_launch_path(&found, exe_dir);
+    if let Some(path) = crate::api::tools::resolve_model_path_in_roots(exe_dir, data_dir, &found_lexical) {
+        return Some(path);
+    }
+    if !Path::new(&lexical).is_absolute() {
+        return None;
+    }
+    let candidate = PathBuf::from(&lexical);
+    let parent = candidate.parent()?;
+    let roots = vec![parent.to_path_buf()];
+    confined_model_candidate(&roots, data_dir, &candidate)
+}
+
+/// Raw lexical validation is intentionally separate from PathGate: no trim, no fallback and no
+/// filesystem probe happens until every raw check has passed.
+fn normalize_model_input(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.chars().any(|ch| ch.is_control()) {
+        return None;
+    }
+    let first = raw.chars().next()?;
+    let last = raw.chars().last()?;
+    if first.is_whitespace() || last.is_whitespace() || matches!(first, '/' | '\\') || matches!(last, '/' | '\\') {
+        return None;
+    }
+    if matches!(raw, "." | "./" | ".\\") {
+        return None;
+    }
+    let mut text = raw.to_string();
+    if text.starts_with("./") || text.starts_with(".\\") {
+        text = text[2..].to_string();
+        if text.is_empty() || text.starts_with('/') || text.starts_with('\\') {
+            return None;
+        }
+    }
+    let drive = has_ascii_drive_prefix(&text);
+    if drive {
+        let bytes = text.as_bytes();
+        if bytes.len() <= 3 || (bytes[2] != b'\\' && bytes[2] != b'/') {
+            return None;
+        }
+    } else if text.contains(':') {
+        return None;
+    }
+    let remainder = if drive { &text[3..] } else { text.as_str() };
+    if remainder.is_empty() || remainder.contains(':') {
+        return None;
+    }
+    for segment in remainder.split(|ch| ch == '/' || ch == '\\') {
+        if segment.is_empty() || matches!(segment, "." | "..") || segment.ends_with('.') || segment.ends_with(' ') {
+            return None;
+        }
+    }
+    Some(text)
+}
+
 /// Wave 9: the reasoning verdict for one model, read from the GGUF header's own chat template -
 /// never guessed from the file name. A template that names a reasoning channel (a level ladder or
 /// the think tag) is thinking-capable; one that names none, or only an enable_thinking toggle this
 /// release's wire cannot carry, is not. The scan reads shard zero of a pack or the single file and
 /// never touches a tensor payload.
 pub fn model_thinking(exe_dir: &Path, data_dir: &Path, model: &str) -> Value {
-    let wanted = model_key(model);
-    let direct = PathBuf::from(model.trim());
-    let mut path: Option<PathBuf> = None;
-    if direct.is_file() {
-        path = Some(direct);
+    let missing = || serde_json::json!({ "ok": false, "supported": false, "kind": "none", "levels": [], "note": "no weights file answers that model" });
+    let Some(normalized) = normalize_model_input(model) else {
+        return missing();
+    };
+    let declared = crate::compat::models_roots(exe_dir, data_dir);
+    let roots = confined_model_roots(exe_dir, data_dir, &declared);
+    let answer_file = |file: &Path| -> Value {
+        match gguf::scan_model_with_validator(file, |candidate| confined_model_candidate(&roots, data_dir, candidate)) {
+            Some(scan) => {
+                let (kind, levels) = gguf::thinking_from_template(&scan.chat_template);
+                serde_json::json!({
+                    "ok": true,
+                    "supported": kind == "levels" || kind == "tags",
+                    "kind": kind,
+                    "levels": levels,
+                    "effort_levels": gguf::effort_levels(&scan.chat_template),
+                    "mtp": scan.has_mtp || scan.nextn_predict_layers > 0,
+                    "moe": scan.has_experts,
+                    "ple": scan.has_ple,
+                })
+            }
+            None => missing(),
+        }
+    };
+
+    // Step 2: direct confined resolution. A missing candidate is not an existing match and therefore
+    // does not prevent the anchored relative forms below from being tried.
+    if let Some(file) = confined_model_candidate(&roots, data_dir, Path::new(&normalized)) {
+        return answer_file(&file);
     }
-    if path.is_none() && !wanted.is_empty() {
-        for m in crate::compat::scan_models(exe_dir, data_dir) {
-            let by_id = model_key(&m.id) == wanted;
-            let by_name = model_key(&m.name) == wanted;
-            let by_path = model_key(&m.path) == wanted;
-            if by_id || by_name || by_path {
-                let p = PathBuf::from(&m.path);
-                if p.is_file() {
-                    path = Some(p);
-                    break;
-                }
+
+    // Step 3: only strictly relative names get safe, known-directory anchors.
+    if !has_ascii_drive_prefix(&normalized) {
+        let mut anchors = vec![exe_dir.join(&normalized), data_dir.join(&normalized)];
+        let first = normalized.split(|ch| ch == '/' || ch == '\\').next().unwrap_or("");
+        let names_dir = |dir: &Path| {
+            dir.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case(first))
+        };
+        if names_dir(exe_dir) {
+            if let Some(parent) = exe_dir.parent() {
+                anchors.push(parent.join(&normalized));
+            }
+        }
+        if names_dir(data_dir) {
+            if let Some(parent) = data_dir.parent() {
+                anchors.push(parent.join(&normalized));
+            }
+        }
+        for anchor in anchors {
+            if let Some(file) = confined_model_candidate(&roots, data_dir, &anchor) {
+                return answer_file(&file);
             }
         }
     }
-    let Some(file) = path else {
-        return serde_json::json!({ "ok": false, "supported": false, "kind": "none", "levels": [], "note": "no weights file answers that model" });
-    };
-    match gguf::scan_model(&file) {
-        Some(scan) => {
-            let (kind, levels) = gguf::thinking_from_template(&scan.chat_template);
-            serde_json::json!({
-                "ok": true,
-                "supported": kind == "levels" || kind == "tags",
-                "kind": kind,
-                "levels": levels,
-                // The effort ladder the template declares, whatever the kind reads: a template
-                // carrying both an enable_thinking toggle and a reasoning_effort ladder still
-                // declares its ladder, and the wire clamp reads it from here.
-                "effort_levels": gguf::effort_levels(&scan.chat_template),
-                // The capability facts the Expert-settings controls read: whether the weights
-                // carry MTP heads (the draft-mtp spec modes), routed experts (the MoE cache
-                // fields) and a PLE table (the lazy-mode hint). Read from the scan, never a name.
-                "mtp": scan.has_mtp || scan.nextn_predict_layers > 0,
-                "moe": scan.has_experts,
-                "ple": scan.has_ple,
-            })
+
+    // Step 4: catalog fallback only after clean lexical validation and no existing direct/anchor match.
+    let wanted = model_key(&normalized);
+    for m in crate::compat::scan_models(exe_dir, data_dir) {
+        let by_id = model_key(&m.id) == wanted;
+        let by_name = model_key(&m.name) == wanted;
+        let by_path = model_key(&m.path) == wanted;
+        if by_id || by_name || by_path {
+            let Some(file) = confined_model_candidate(&roots, data_dir, Path::new(&m.path)) else {
+                return missing();
+            };
+            return answer_file(&file);
         }
-        None => serde_json::json!({ "ok": false, "supported": false, "kind": "none", "levels": [], "note": "the file holds no readable GGUF header" }),
     }
+    missing()
 }
 
 fn app_settings_path(data_dir: &Path) -> PathBuf {

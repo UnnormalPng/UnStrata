@@ -329,6 +329,12 @@ pub fn pick_folder_dialog(_title: &str) -> Option<std::path::PathBuf> {
     None
 }
 
+/// One process object handle. Identity checks and termination use this same handle, so a PID reused
+/// after the process exits cannot redirect an orphan reap to a new process.
+pub struct ProcessHandle {
+    handle: *mut std::ffi::c_void,
+}
+
 #[cfg(target_os = "windows")]
 mod kernel {
     use crate::win_ffi::{
@@ -438,6 +444,7 @@ mod kernel {
         // Performance Package 3: bind one process to a mask of logical processors. Children created
         // afterwards inherit the mask, which is why one call on the spawned worker covers the tree.
         fn SetProcessAffinityMask(process: *mut c_void, mask: usize) -> i32;
+        fn GetProcessAffinityMask(process: *mut c_void, process_mask: *mut usize, system_mask: *mut usize) -> i32;
         fn IsProcessInJob(process: *mut c_void, job: *mut c_void, result: *mut i32) -> i32;
         // Only the test that proves the engine job's priority limit reads this; the shipped binary
         // never asks the kernel for a priority class, so it is declared under cfg(test) to keep the
@@ -2215,6 +2222,55 @@ mod kernel {
         Ok(rows)
     }
 
+    impl super::ProcessHandle {
+        /// Read identity facts from the process object represented by this handle.
+        pub fn identity(&self) -> Option<(u64, String)> {
+            let mut creation = FileTime { dw_low_date_time: 0, dw_high_date_time: 0 };
+            let mut exit = FileTime { dw_low_date_time: 0, dw_high_date_time: 0 };
+            let mut kernel = FileTime { dw_low_date_time: 0, dw_high_date_time: 0 };
+            let mut user = FileTime { dw_low_date_time: 0, dw_high_date_time: 0 };
+            if unsafe { GetProcessTimes(self.handle, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
+                return None;
+            }
+            let ticks = crate::win_ffi::ft_u64(&creation) as i128;
+            let unix_ms = ticks / 10_000 - 11_644_473_600_000;
+            let created = u64::try_from(unix_ms).ok()?;
+            let mut buffer = [0u16; 32_768];
+            let mut length = buffer.len() as u32;
+            let ok = unsafe { QueryFullProcessImageNameW(self.handle, 0, buffer.as_mut_ptr(), &mut length) };
+            if ok == 0 || length as usize > buffer.len() {
+                return None;
+            }
+            Some((created, String::from_utf16_lossy(&buffer[..length as usize])))
+        }
+
+        pub fn active(&self) -> bool {
+            let mut code = 0u32;
+            (unsafe { GetExitCodeProcess(self.handle, &mut code) }) != 0 && code == 259
+        }
+
+        pub fn terminate(&self) -> bool {
+            (unsafe { TerminateProcess(self.handle, 0) }) != 0
+        }
+    }
+
+    impl Drop for super::ProcessHandle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+
+    pub fn open_process_handle(pid: u32) -> Option<super::ProcessHandle> {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, pid) };
+        if handle.is_null() {
+            None
+        } else {
+            Some(super::ProcessHandle { handle })
+        }
+    }
+
     /// The executable image path reported by the kernel without reading the target's memory.
     pub fn process_image_name(pid: u32) -> Option<String> {
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
@@ -2639,19 +2695,29 @@ mod kernel {
 
     /// Performance Package 3: bind one process to a mask of logical processors. A mask of 0 means
     /// "nothing to bind" and answers true without touching the kernel. The handle needs
-    /// PROCESS_SET_INFORMATION only; every child the worker raises afterwards inherits the mask.
+    /// PROCESS_SET_INFORMATION and PROCESS_QUERY_INFORMATION; every child the worker raises
+    /// afterwards inherits the mask.
     pub fn set_affinity(pid: u32, mask: u64) -> bool {
         if pid == 0 || mask == 0 {
             return true;
         }
-        let process = unsafe { OpenProcess(PROCESS_SET_INFORMATION, 0, pid) };
-        if process.is_null() {
+        let raw = unsafe { OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION, 0, pid) };
+        if raw.is_null() {
             return false;
         }
-        let ok = unsafe { SetProcessAffinityMask(process, mask as usize) };
-        unsafe {
-            CloseHandle(process);
+        // The guard closes the object on every early return, including a failed affinity query.
+        let process = super::ProcessHandle { handle: raw };
+        let mut process_mask = 0usize;
+        let mut system_mask = 0usize;
+        if unsafe { GetProcessAffinityMask(process.handle, &mut process_mask, &mut system_mask) } == 0 {
+            return true;
         }
+        let allowed = mask & process_mask as u64 & system_mask as u64;
+        if allowed == 0 {
+            // A present GPU/CPU policy with no allowed bit is a clean no-op, not an OS error.
+            return true;
+        }
+        let ok = unsafe { SetProcessAffinityMask(process.handle, allowed as usize) };
         ok != 0
     }
 
@@ -3699,6 +3765,19 @@ pub fn process_creation_time(pid: u32) -> Option<u64> {
     }
 }
 
+/// Open one process object for identity verification and, only after those checks, termination.
+pub fn open_process_handle(pid: u32) -> Option<ProcessHandle> {
+    #[cfg(target_os = "windows")]
+    {
+        kernel::open_process_handle(pid)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// End one process this module identified as ours. Returns false when the kernel refused it.
 pub fn terminate_process(pid: u32) -> bool {
     #[cfg(target_os = "windows")]
@@ -4498,6 +4577,17 @@ mod tests {
             (16, 24, 40, 44, 564),
             "PROCESSENTRY32W field offsets match the SDK"
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn process_handle_reads_identity_without_terminating() {
+        let pid = std::process::id();
+        let process = open_process_handle(pid).expect("the current process handle opens");
+        let (created, image) = process.identity().expect("identity comes from the same handle");
+        assert_eq!(process_creation_time(pid), Some(created));
+        assert_eq!(process_image_name(pid), Some(image));
+        assert!(process.active(), "the current process is active");
     }
 
     /// The startup records and the flags the handle-list spawn passes. Every one of these is asserted

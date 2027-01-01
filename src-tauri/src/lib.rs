@@ -2006,12 +2006,13 @@ mod tests {
     /// is pointed at, before any folder is created and before the UI port is bound.
     #[test]
     fn the_guard_runs_before_the_profile_the_folders_and_the_port() {
-        let source = include_str!("main.rs");
-        let guard = source.find("instance_guard::create").expect("the guard is called in main");
-        let profile = source
+        let source = include_str!("lib.rs");
+        let boot = &source[source.find("pub fn run_app").expect("run_app owns the boot path")..];
+        let guard = boot.find("instance_guard::create").expect("the guard is called in run_app");
+        let profile = boot
             .find("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER")
             .expect("the browser profile env is set");
-        let opening = source.find("window opening: port").expect("the port bind is logged");
+        let opening = boot.find("window opening: port").expect("the port bind is logged");
         assert!(guard < profile, "the mutex is taken before the browser profile is pointed at");
         assert!(guard < opening, "the mutex is taken before the UI port is bound");
     }
@@ -2060,20 +2061,21 @@ mod tests {
     /// the loader would otherwise append over it, and hands the set to the window - in that order.
     #[test]
     fn the_boot_path_owns_the_switches_and_clears_the_environment() {
-        let source = include_str!("main.rs");
-        let built = source
+        let source = include_str!("lib.rs");
+        let boot = &source[source.find("pub fn run_app").expect("run_app owns the boot path")..];
+        let built = boot
             .find("let browser_args = webview_browser_args(")
             .expect("the merged set is built at boot");
-        let cleared = source
+        let cleared = boot
             .find("remove_var(\"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS\")")
             .expect("the environment variable is cleared");
-        let applied = source
+        let applied = boot
             .find(".additional_browser_args(&browser_args)")
             .expect("the merged set reaches the window");
         assert!(built < cleared, "the set is built before the environment is cleared");
         assert!(cleared < applied, "the environment is cleared before the window is built");
         assert!(
-            !source.contains("set_var(\"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS\""),
+            !boot.contains("set_var(\"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS\""),
             "the boot path never writes the environment variable it just cleared"
         );
     }

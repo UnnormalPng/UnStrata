@@ -3013,6 +3013,32 @@ pub(crate) fn percent_decode(raw: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+/// Decode one URI path segment exactly once. Unlike query decoding, '+' stays literal; malformed
+/// escapes and invalid UTF-8 are rejected instead of being replaced with U+FFFD.
+pub(crate) fn percent_decode_strict(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        if i + 2 >= bytes.len() {
+            return None;
+        }
+        let hi = hex_digit(bytes[i + 1]);
+        let lo = hex_digit(bytes[i + 2]);
+        if hi == 16 || lo == 16 {
+            return None;
+        }
+        out.push((hi << 4) | lo);
+        i += 3;
+    }
+    String::from_utf8(out).ok()
+}
+
 /// The cross-session seeker (Task 2.2). ripgrep ships inside this release (`Release\bin\rg.exe`);
 /// the pattern is case-insensitive and multiline, the run is bounded by 200 ms and 200 matches so a
 /// broad query cannot hang the UI, and only the app's own folders are searched - never a path the
@@ -3375,17 +3401,21 @@ pub(crate) fn resolve_attachment_path(state: &AppState, raw: &str) -> Option<Pat
 }
 
 /// Header reads stay inside the declared model roots, including the read-only release junction.
-pub(crate) fn resolve_model_path(state: &AppState, raw: &str) -> Option<PathBuf> {
-    let mut allowed_roots = crate::compat::models_roots(&state.exe_dir, &state.data_dir);
-    allowed_roots.push(state.exe_dir.join("models"));
-    allowed_roots.push(state.data_dir.join("models"));
+pub(crate) fn resolve_model_path_in_roots(exe_dir: &Path, data_dir: &Path, raw: &str) -> Option<PathBuf> {
+    let mut allowed_roots = crate::compat::models_roots(exe_dir, data_dir);
+    allowed_roots.push(exe_dir.join("models"));
+    allowed_roots.push(data_dir.join("models"));
     for root in allowed_roots {
-        let gate = crate::path_gate::PathGate::new(&root, crate::path_gate::Scope::Model).with_data_dir(&state.data_dir);
+        let gate = crate::path_gate::PathGate::new(&root, crate::path_gate::Scope::Model).with_data_dir(data_dir);
         if let Ok(real) = gate.resolve(raw, crate::path_gate::AccessMode::Read) {
             return Some(real);
         }
     }
     None
+}
+
+pub(crate) fn resolve_model_path(state: &AppState, raw: &str) -> Option<PathBuf> {
+    resolve_model_path_in_roots(&state.exe_dir, &state.data_dir, raw)
 }
 
 /// The offline planner also accepts an explicitly named absolute GGUF outside the catalog roots.
@@ -5680,35 +5710,47 @@ pub(crate) fn save_turn_checkpoint(state: &AppState, session_id: Option<&str>) -
     if std::fs::create_dir_all(&dir).is_err() {
         return None;
     }
-    let mut manifest = Vec::new();
-    for (path, original, written) in &entries {
-        if checkpoint_excluded(&root, path) {
-            continue;
-        }
-        let after = std::fs::read(path)
-            .or_else(|_| written.clone().ok_or(()))
-            .ok()
-            .filter(|b| (b.len() as u64) <= COW_MAX_FILE_BYTES);
-        let orig_sha = original.as_ref().map(|b| sha_hex(b));
-        if let (Some(sha), Some(bytes)) = (orig_sha.as_ref(), original.as_ref()) {
-            let _ = std::fs::write(dir.join(format!("{sha}.bin")), bytes);
-        }
-        let after_sha = after.as_ref().map(|b| sha_hex(b));
-        if let (Some(sha), Some(bytes)) = (after_sha.as_ref(), after.as_ref()) {
-            let _ = std::fs::write(dir.join(format!("{sha}.bin")), bytes);
-        }
-        manifest.push(serde_json::json!({
-            "path": path.to_string_lossy(),
-            "origSha": orig_sha,
-            "afterSha": after_sha,
-        }));
-    }
     let chat = newest_session_file(state, session_id);
-    if let Some(session_path) = &chat {
-        let _ = std::fs::copy(session_path, dir.join("chat.jsonl"));
+    let written = (|| -> Result<(), String> {
+        let mut manifest = Vec::new();
+        for (path, original, written) in &entries {
+            if checkpoint_excluded(&root, path) {
+                continue;
+            }
+            let after = std::fs::read(path)
+                .or_else(|_| written.clone().ok_or(()))
+                .ok()
+                .filter(|b| (b.len() as u64) <= COW_MAX_FILE_BYTES);
+            let orig_sha = original.as_ref().map(|b| sha_hex(b));
+            if let (Some(sha), Some(bytes)) = (orig_sha.as_ref(), original.as_ref()) {
+                crate::compat::atomic_write_bytes(&dir.join(format!("{sha}.bin")), bytes)
+                    .map_err(|why| format!("checkpoint blob {sha} could not be written: {why}"))?;
+            }
+            let after_sha = after.as_ref().map(|b| sha_hex(b));
+            if let (Some(sha), Some(bytes)) = (after_sha.as_ref(), after.as_ref()) {
+                crate::compat::atomic_write_bytes(&dir.join(format!("{sha}.bin")), bytes)
+                    .map_err(|why| format!("checkpoint blob {sha} could not be written: {why}"))?;
+            }
+            manifest.push(serde_json::json!({
+                "path": path.to_string_lossy(),
+                "origSha": orig_sha,
+                "afterSha": after_sha,
+            }));
+        }
+        if let Some(session_path) = &chat {
+            let bytes = std::fs::read(session_path)
+                .map_err(|why| format!("the transcript could not be read: {why}"))?;
+            crate::compat::atomic_write_bytes(&dir.join("chat.jsonl"), &bytes)
+                .map_err(|why| format!("the transcript could not be checkpointed: {why}"))?;
+        }
+        let wrote = serde_json::json!({ "id": id, "files": manifest, "chat": chat.as_ref().map(|p| p.to_string_lossy().to_string()) });
+        crate::compat::atomic_write_file(&dir.join("manifest.json"), &wrote.to_string())
+            .map_err(|why| format!("the checkpoint manifest could not be written: {why}"))
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return None;
     }
-    let wrote = serde_json::json!({ "id": id, "files": manifest, "chat": chat.as_ref().map(|p| p.to_string_lossy().to_string()) });
-    let _ = std::fs::write(dir.join("manifest.json"), wrote.to_string());
     Some(id)
 }
 
@@ -5777,6 +5819,40 @@ pub(crate) fn checkpoint_list(state: &AppState) -> Value {
     serde_json::json!({ "ok": true, "checkpoints": rows })
 }
 
+struct CheckpointMutation {
+    path: PathBuf,
+    previous: Option<Vec<u8>>,
+}
+
+fn checkpoint_previous(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(why) => Err(format!("the current bytes could not be read: {why}")),
+    }
+}
+
+fn rollback_checkpoint(mutations: Vec<CheckpointMutation>) -> Vec<String> {
+    let mut errors = Vec::new();
+    for mutation in mutations.into_iter().rev() {
+        match mutation.previous {
+            Some(bytes) => {
+                if let Err(why) = crate::compat::atomic_write_bytes(&mutation.path, &bytes) {
+                    errors.push(format!("{}: rollback failed: {why}", mutation.path.display()));
+                }
+            }
+            None => {
+                match std::fs::remove_file(&mutation.path) {
+                    Ok(()) => {}
+                    Err(why) if why.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(why) => errors.push(format!("{}: rollback delete failed: {why}", mutation.path.display())),
+                }
+            }
+        }
+    }
+    errors
+}
+
 /// Restore one checkpoint in one of three states: the files, the transcript, or both. The
 /// containment and exclusion laws are re-checked at restore, so a checkpoint copied from
 /// another machine cannot write outside the workspace.
@@ -5809,45 +5885,135 @@ pub(crate) fn restore_checkpoint(state: &AppState, id: &str, what: &str) -> (Val
     let root = tool_scope_root(state);
     let mut restored = 0u64;
     let mut removed = 0u64;
+    let mut chat_restored = false;
+    let mut errors: Vec<String> = Vec::new();
+    let mut mutations: Vec<CheckpointMutation> = Vec::new();
     if what == "files" || what == "both" {
-        if let Some(files) = manifest["files"].as_array() {
-            for entry in files {
-                let path = PathBuf::from(entry["path"].as_str().unwrap_or(""));
-                if checkpoint_excluded(&root, &path) {
-                    continue;
-                }
-                match entry["origSha"].as_str() {
-                    Some(sha) => {
-                        if let Ok(bytes) = std::fs::read(dir.join(format!("{sha}.bin"))) {
-                            if let Some(parent) = path.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                            if std::fs::write(&path, &bytes).is_ok() {
-                                restored += 1;
-                            }
+        let Some(files) = manifest["files"].as_array() else {
+            errors.push(String::from("the checkpoint manifest has no file list"));
+            return (
+                serde_json::json!({ "ok": false, "status": "error", "error": "the checkpoint manifest has no file list", "errors": errors }),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            );
+        };
+        for entry in files {
+            let path = PathBuf::from(entry["path"].as_str().unwrap_or(""));
+            if path.as_os_str().is_empty() || checkpoint_excluded(&root, &path) {
+                errors.push(format!("{}: the restore path is excluded", path.display()));
+                continue;
+            }
+            match entry["origSha"].as_str() {
+                Some(sha) => {
+                    let bytes = match std::fs::read(dir.join(format!("{sha}.bin"))) {
+                        Ok(bytes) => bytes,
+                        Err(why) => {
+                            errors.push(format!("{}: the checkpoint blob could not be read: {why}", path.display()));
+                            continue;
+                        }
+                    };
+                    let previous = match checkpoint_previous(&path) {
+                        Ok(previous) => previous,
+                        Err(why) => {
+                            errors.push(format!("{}: {why}", path.display()));
+                            continue;
+                        }
+                    };
+                    if let Some(parent) = path.parent() {
+                        if let Err(why) = std::fs::create_dir_all(parent) {
+                            errors.push(format!("{}: the target folder could not be created: {why}", path.display()));
+                            continue;
                         }
                     }
-                    None => {
-                        /* The turn created the file: restoring its absence deletes it. */
-                        if std::fs::remove_file(&path).is_ok() {
+                    match crate::compat::atomic_write_bytes(&path, &bytes) {
+                        Ok(()) => {
+                            mutations.push(CheckpointMutation { path: path.clone(), previous });
+                            restored += 1;
+                        }
+                        Err(why) => errors.push(format!("{}: the atomic restore failed: {why}", path.display())),
+                    }
+                }
+                None => {
+                    /* The turn created the file: restoring its absence deletes it. */
+                    let previous = match checkpoint_previous(&path) {
+                        Ok(previous) => previous,
+                        Err(why) => {
+                            errors.push(format!("{}: {why}", path.display()));
+                            continue;
+                        }
+                    };
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {
+                            mutations.push(CheckpointMutation { path: path.clone(), previous });
                             removed += 1;
                         }
+                        Err(why) if why.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(why) => errors.push(format!("{}: the restore delete failed: {why}", path.display())),
                     }
                 }
             }
         }
     }
-    let mut chat_restored = false;
-    if (what == "chat" || what == "both") && dir.join("chat.jsonl").is_file() {
-        if let Some(target) = manifest["chat"].as_str() {
+    if what == "chat" || what == "both" {
+        let chat_path = dir.join("chat.jsonl");
+        if !chat_path.is_file() {
+            errors.push(String::from("the checkpoint has no transcript to restore"));
+        } else if let Some(target) = manifest["chat"].as_str() {
             let target = PathBuf::from(target);
             /* The transcript target must sit in this host's own session folder. */
-            if path_in_folder(&target, &state.data_dir.join("sessions")) {
-                if std::fs::copy(dir.join("chat.jsonl"), &target).is_ok() {
-                    chat_restored = true;
+            if !path_in_folder(&target, &state.data_dir.join("sessions")) {
+                errors.push(format!("{}: the transcript target is outside the session folder", target.display()));
+            } else {
+                let bytes = match std::fs::read(&chat_path) {
+                    Ok(bytes) => Some(bytes),
+                    Err(why) => {
+                        errors.push(format!("the checkpoint transcript could not be read: {why}"));
+                        None
+                    }
+                };
+                if let Some(bytes) = bytes {
+                    let previous = match checkpoint_previous(&target) {
+                        Ok(previous) => previous,
+                        Err(why) => {
+                            errors.push(format!("{}: {why}", target.display()));
+                            None
+                        }
+                    };
+                    if errors.is_empty() {
+                        if let Some(parent) = target.parent() {
+                            if let Err(why) = std::fs::create_dir_all(parent) {
+                                errors.push(format!("{}: the transcript folder could not be created: {why}", target.display()));
+                            }
+                        }
+                    }
+                    if errors.is_empty() {
+                        match crate::compat::atomic_write_bytes(&target, &bytes) {
+                            Ok(()) => {
+                                mutations.push(CheckpointMutation { path: target, previous });
+                                chat_restored = true;
+                            }
+                            Err(why) => errors.push(format!("{}: the atomic transcript restore failed: {why}", target.display())),
+                        }
+                    }
                 }
             }
+        } else {
+            errors.push(String::from("the checkpoint manifest has no transcript target"));
         }
+    }
+    if !errors.is_empty() {
+        errors.extend(rollback_checkpoint(mutations));
+        return (
+            serde_json::json!({
+                "ok": false,
+                "status": "error",
+                "error": "checkpoint restore failed; rollback was attempted",
+                "errors": errors,
+                "restored": restored,
+                "removed": removed,
+                "chatRestored": chat_restored,
+            }),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        );
     }
     (
         serde_json::json!({
@@ -5990,9 +6156,18 @@ pub(crate) fn plan_mode_tool_refusal(tool_name: &str) -> Value {
 /// Map a native HTTP tool door to the AI tool name it executes. Human settings and vault routes are
 /// intentionally not mapped: Plan mode's AI allowlist must not become a ban on human note editing.
 fn ai_tool_context(parsed: &Value) -> bool {
-    ["tool", "toolCallId", "turnId", "turn_id"]
-        .iter()
-        .any(|key| parsed.get(*key).is_some())
+    const KEYS: &[&str] = &["tool", "toolcallid", "tool_call_id", "turnid", "turn_id"];
+    let Some(object) = parsed.as_object() else { return false };
+    object.iter().any(|(key, value)| {
+        if !KEYS.contains(&key.to_ascii_lowercase().as_str()) {
+            return false;
+        }
+        match value {
+            Value::Null => false,
+            Value::String(text) => !text.trim().is_empty(),
+            _ => true,
+        }
+    })
 }
 
 pub(crate) fn plan_mode_request_tool(method: &str, path: &str, body: &[u8]) -> Option<String> {
@@ -6092,24 +6267,422 @@ pub(crate) fn filter_tool_schemas_for_state(state: &AppState, body: Bytes, plan_
     Bytes::from(value.to_string())
 }
 
-/// The doors Plan mode refuses: the shell family and the write family - every tool that changes
-/// a byte on this machine or drives the real mouse. Reads, web and the verify trio stay.
-pub(crate) const PLAN_BANNED_PATHS: &[&str] = &[
-    "/api/tools/execute",
-    "/api/tools/multi_edit",
-    "/api/tools/write_file",
-    "/api/tools/undo_edit",
-    "/api/desktop/action",
+/// The single default-deny decision for a Plan Mode HTTP request. `InspectBody` is resolved only
+/// after the router has read the raw body; no handler may turn a malformed body into an empty one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlanRoutePolicy {
+    Allow,
+    DenyRefused,
+    DenyTool(String),
+    InspectBody,
+}
+
+fn plan_percent_decode(raw: &str) -> Option<String> {
+    percent_decode_strict(raw)
+}
+
+fn plan_forbidden_path_bytes(raw: &str) -> bool {
+    raw.bytes().any(|byte| byte == 0 || byte < 0x20 || byte == 0x7f)
+        || raw.chars().any(|ch| matches!(ch, '?' | '#' | '\\'))
+        || raw.split('/').any(|segment| segment == "..")
+}
+
+fn plan_files_or_artifacts(path: &str) -> bool {
+    let decoded = plan_percent_decode(path).unwrap_or_else(|| path.to_string());
+    let canonical = |raw: &str| {
+        let mut segments = Vec::new();
+        for segment in raw.split('/') {
+            if segment.is_empty() || segment == "." {
+                continue;
+            }
+            segments.push(segment.to_ascii_lowercase());
+        }
+        format!("/{}", segments.join("/"))
+    };
+    for raw in [path, decoded.as_str()] {
+        let folded = canonical(raw);
+        if folded == "/api/files"
+            || folded.starts_with("/api/files/")
+            || folded == "/api/artifacts"
+            || folded.starts_with("/api/artifacts/")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn plan_valid_segment_id(raw: &str) -> bool {
+    let Some(decoded) = plan_percent_decode(raw) else { return false };
+    !decoded.is_empty()
+        && decoded != "."
+        && decoded != ".."
+        && !decoded.contains('/')
+        && !decoded.contains('\\')
+        && !decoded.contains('%')
+        && !decoded.chars().any(|ch| matches!(ch, '?' | '#'))
+        && !decoded.bytes().any(|byte| byte == 0 || byte < 0x20 || byte == 0x7f)
+}
+
+fn plan_normalized_path(raw: &str) -> String {
+    let mut segments = Vec::new();
+    for segment in raw.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        segments.push(segment.to_ascii_lowercase());
+    }
+    format!("/{}", segments.join("/"))
+}
+
+fn plan_normalized_has_prefix(path: &str, prefix: &str) -> bool {
+    path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn plan_noncanonical_raw(raw: &str) -> bool {
+    raw.contains("//")
+        || (raw.len() > 1 && raw.ends_with('/'))
+        || raw.split('/').any(|segment| segment == "." || segment == "..")
+}
+
+fn plan_valid_model_path_suffix(path: &str) -> bool {
+    let suffix = if let Some(suffix) = path.strip_prefix("/api/models/preset/") {
+        suffix
+    } else if let Some(suffix) = path.strip_prefix("/api/models/thinking/") {
+        suffix
+    } else {
+        return false;
+    };
+    if suffix.is_empty() {
+        return false;
+    }
+    let Some(decoded) = plan_percent_decode(suffix) else { return false };
+    if decoded.is_empty()
+        || decoded.contains('%')
+        || decoded.chars().any(|ch| matches!(ch, '?' | '#'))
+        || decoded.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return false;
+    }
+    let components: Vec<&str> = decoded.split(|ch| ch == '/' || ch == '\\').collect();
+    !components.is_empty()
+        && components.iter().all(|component| {
+            !component.is_empty() && *component != "." && *component != ".."
+        })
+}
+
+const PLAN_GET_EXACT: &[&str] = &[
+    "/metrics", "/v1/metrics", "/v1/models",
+    "/api/health", "/api/window", "/api/engine/metrics", "/api/hardware",
+    "/api/diagnostics", "/api/bug-report", "/api/telemetry/stream", "/api/disk/drives",
+    "/api/workspace/baseline", "/api/engine", "/api/engine/config", "/api/workspace",
+    "/api/engine/backend", "/api/engine/kind", "/api/packs/bench", "/api/engine/packs",
+    "/api/engine/channels", "/api/engine/updater/progress", "/api/engine/updater/latest",
+    "/api/updates/check", "/api/updates/progress", "/api/engine/presets", "/api/app-settings",
+    "/api/directive", "/api/roles", "/api/native/clipboard", "/api/native/window",
+    "/api/desktop/status", "/api/vision/config", "/api/web/settings", "/api/usage",
+    "/api/checkpoints", "/api/modules", "/api/mcp/servers", "/api/tools/modular",
+    "/api/chat/last-compaction", "/api/engine/moe-plan", "/api/voice/availability",
+    "/api/search", "/api/engine/logs", "/api/models/catalog", "/api/models/paths",
+    "/api/setup", "/api/models", "/api/serving", "/api/monitor", "/api/skills",
+    "/api/model-providers", "/api/image-models", "/api/runtime", "/api/native",
+    "/api/workspaces", "/api/projects", "/api/events", "/api/palette", "/api/app/mode",
+    "/api/native/tune/effective", "/api/native/logs", "/api/control/status", "/api/fonts",
+    "/api/ui/settings", "/api/prefs", "/api/agent/pending", "/api/agent/tools", "/api/tasks",
+    "/api/turn/versions", "/api/run/settings", "/api/chat/folder", "/api/metrics",
+    "/api/sessions", "/api/history", "/api/memories", "/api/schemas", "/api/instructions",
+    "/api/titlebar", "/api/storage/models-directory", "/api/local-models", "/api/native/models",
+    "/api/models/settings", "/api/native/settings", "/api/settings", "/api/engine/export",
+    "/api/chat", "/api/chat/stream", "/api/agent/tools/custom",
 ];
 
-/// Whether the run store holds Plan mode right now. A missing file is Build mode, but a corrupt or
-/// unreadable store is fail-closed: the write/exec doors stay banned instead of silently falling
-/// back to Build mode and bypassing the person's last known safety choice.
-pub(crate) fn plan_mode_active(state: &AppState) -> bool {
-    match crate::compat::run_settings(state) {
-        Ok(settings) => settings.get("mode").and_then(Value::as_str) == Some("plan"),
-        Err(_) => true,
+fn plan_get_route_allowed(path: &str) -> bool {
+    if PLAN_GET_EXACT.contains(&path) {
+        return true;
     }
+    let segments: Vec<&str> = path.split('/').skip(1).collect();
+    if segments.len() == 3
+        && segments[0] == "api"
+        && matches!(segments[1], "export" | "sessions" | "models" | "fonts" | "skills")
+        && plan_valid_segment_id(segments[2])
+    {
+        return true;
+    }
+    if segments.len() == 4 && segments[0] == "api" {
+        if segments[1] == "sessions" && segments[3] == "export" && plan_valid_segment_id(segments[2]) {
+            return true;
+        }
+        if segments[1] == "native" && segments[2] == "models" && plan_valid_segment_id(segments[3]) {
+            return true;
+        }
+    }
+    if segments.len() == 5
+        && segments[0] == "api"
+        && segments[1] == "native"
+        && segments[2] == "models"
+        && matches!(segments[4], "settings" | "settings-file")
+        && plan_valid_segment_id(segments[3])
+    {
+        return true;
+    }
+    (path.starts_with("/api/models/preset/") || path.starts_with("/api/models/thinking/"))
+        && plan_valid_model_path_suffix(path)
+}
+
+/// Pure route policy. The caller supplies `req.uri().path()`, never a query string. When Plan Mode
+/// is off the caller ignores this decision, preserving the existing router and status behavior.
+pub(crate) fn plan_mode_route_policy(method: &str, path: &str) -> PlanRoutePolicy {
+    if !path.starts_with('/')
+        || path.chars().any(|ch| matches!(ch, '?' | '#' | '\\'))
+        || path.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return PlanRoutePolicy::DenyRefused;
+    }
+    let Some(decoded) = plan_percent_decode(path) else {
+        return PlanRoutePolicy::DenyRefused;
+    };
+    if decoded.contains('%')
+        || decoded.chars().any(|ch| matches!(ch, '?' | '#'))
+        || decoded.bytes().any(|byte| byte.is_ascii_control())
+        || decoded.contains("//")
+        || decoded.split('/').any(|segment| segment == "." || segment == "..")
+    {
+        return PlanRoutePolicy::DenyRefused;
+    }
+    let model_path_read = matches!(method, "GET" | "HEAD" | "OPTIONS")
+        && (path.starts_with("/api/models/preset/") || path.starts_with("/api/models/thinking/"));
+    if decoded.contains('\\') && !model_path_read {
+        return PlanRoutePolicy::DenyRefused;
+    }
+    if model_path_read && !plan_valid_model_path_suffix(path) {
+        return PlanRoutePolicy::DenyRefused;
+    }
+    if !matches!(method, "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" | "PATCH" | "DELETE") {
+        return PlanRoutePolicy::DenyRefused;
+    }
+
+    let raw_normalized = plan_normalized_path(path);
+    let decoded_normalized = plan_normalized_path(&decoded);
+    let backend = ["/api", "/v1", "/admin", "/metrics"].iter().any(|prefix| {
+        plan_normalized_has_prefix(&raw_normalized, prefix)
+            || plan_normalized_has_prefix(&decoded_normalized, prefix)
+    });
+    if !backend {
+        return if matches!(method, "GET" | "HEAD" | "OPTIONS") {
+            PlanRoutePolicy::Allow
+        } else {
+            PlanRoutePolicy::DenyRefused
+        };
+    }
+    if plan_noncanonical_raw(path) || plan_noncanonical_raw(&decoded) || plan_files_or_artifacts(path) {
+        return PlanRoutePolicy::DenyRefused;
+    }
+    if matches!(method, "GET" | "HEAD") {
+        return if plan_get_route_allowed(path) {
+            PlanRoutePolicy::Allow
+        } else {
+            PlanRoutePolicy::DenyRefused
+        };
+    }
+    if method == "OPTIONS" {
+        if plan_get_route_allowed(path) {
+            return PlanRoutePolicy::Allow;
+        }
+        for non_get in ["POST", "PUT", "PATCH", "DELETE"] {
+            if matches!(
+                plan_non_get_route_policy(non_get, path),
+                PlanRoutePolicy::Allow | PlanRoutePolicy::InspectBody
+            ) {
+                return PlanRoutePolicy::Allow;
+            }
+        }
+        return PlanRoutePolicy::DenyRefused;
+    }
+    plan_non_get_route_policy(method, path)
+}
+
+/// The existing audited non-GET groups, reached only after the shared two-layer path checks.
+fn plan_non_get_route_policy(method: &str, path: &str) -> PlanRoutePolicy {
+    if !path.starts_with('/')
+        || path.chars().any(|ch| matches!(ch, '?' | '#' | '\\'))
+        || plan_forbidden_path_bytes(path)
+    {
+        return PlanRoutePolicy::DenyRefused;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%5c") || lower.contains("%00") {
+        return PlanRoutePolicy::DenyRefused;
+    }
+    let Some(decoded) = plan_percent_decode(path) else {
+        return PlanRoutePolicy::DenyRefused;
+    };
+    if plan_forbidden_path_bytes(&decoded) || plan_files_or_artifacts(path) {
+        return PlanRoutePolicy::DenyRefused;
+    }
+
+    // No mutating GET or method-wildcard arm exists in the audited router. GET/HEAD/OPTIONS are
+    // read-only only after the file/artifact and canonical-path checks above.
+    if matches!(method, "GET" | "HEAD" | "OPTIONS") {
+        return PlanRoutePolicy::Allow;
+    }
+
+    let noncanonical = |candidate: &str| {
+        candidate.contains("//")
+            || (candidate.len() > 1 && candidate.ends_with('/'))
+            || candidate.split('/').any(|segment| segment == "." || segment == "..")
+    };
+    if noncanonical(path) || noncanonical(&decoded) || decoded.contains('%') || lower.contains("%2f") {
+        // Pre-flight found no owner%2Frepo caller and compat does not decode model load ids, so no
+        // encoded-slash exception is granted for model load/cancel routes.
+        return PlanRoutePolicy::DenyRefused;
+    }
+
+    if method == "POST" && path == "/api/sessions/save" {
+        return PlanRoutePolicy::Allow;
+    }
+
+    let segments: Vec<&str> = path.split('/').skip(1).collect();
+    if segments.len() >= 3 && segments[0] == "api" && segments[1] == "sessions" {
+        let id_ok = plan_valid_segment_id(segments[2]);
+        match segments.len() {
+            3 if method == "DELETE" && id_ok => return PlanRoutePolicy::Allow,
+            4 if method == "PATCH" && id_ok && matches!(segments[3], "title" | "meta") => {
+                return PlanRoutePolicy::Allow;
+            }
+            5 if matches!(method, "PATCH" | "DELETE")
+                && id_ok
+                && segments[3] == "messages"
+                && !segments[4].is_empty()
+                && segments[4].bytes().all(|byte| byte.is_ascii_digit())
+                && segments[4].parse::<usize>().is_ok() =>
+            {
+                return PlanRoutePolicy::Allow;
+            }
+            3 | 4 | 5 => return PlanRoutePolicy::DenyRefused,
+            _ => {}
+        }
+    }
+    if segments.len() == 4
+        && segments[0] == "api"
+        && segments[1] == "models"
+        && segments[3] == "cancel"
+    {
+        return if method == "POST" && plan_valid_segment_id(segments[2]) {
+            PlanRoutePolicy::Allow
+        } else {
+            PlanRoutePolicy::DenyRefused
+        };
+    }
+
+    if method == "POST" && matches!(
+        path,
+        "/api/chat"
+            | "/api/chat/raw"
+            | "/api/chat/stream"
+            | "/api/chat/stop"
+            | "/v1/chat/completions"
+            | "/v1/responses"
+            | "/v1/messages"
+            | "/v1/messages/count_tokens"
+            | "/api/roles/ask"
+            | "/api/tools/job_poll"
+            | "/api/tools/job_kill"
+            | "/api/research/status"
+            | "/api/research/cancel"
+            | "/api/chat/context-inspect"
+            | "/api/chat/search"
+            | "/api/mentions/search"
+            | "/api/mentions/read"
+            | "/api/search"
+            | "/api/engine/moe-plan"
+            | "/api/tools/read_slice"
+            | "/api/tools/fast_search"
+            | "/api/tools/file_outline"
+            | "/api/tools/read_skill"
+            | "/api/web/search"
+            | "/api/desktop/inspect"
+            | "/api/desktop/observe"
+            | "/api/vision/inspect"
+            | "/api/vision/ui-map"
+            | "/api/vision/ui-zoom"
+            | "/api/vault/manifest"
+            | "/api/vault/read"
+            | "/api/vault/search"
+            | "/api/vault/links"
+            | "/api/checkpoints/diff"
+            | "/api/native/diff"
+            | "/api/local-models/inspect"
+            | "/api/local-models/browse"
+            | "/api/native/local/preview"
+            | "/api/models/remote/check"
+            | "/api/models/remote/download/status"
+            | "/api/models/remote/search"
+            | "/api/tools/compute_verify"
+            | "/api/tools/data_probe"
+            | "/api/tools/sys_probe"
+            | "/api/engine/fetch_models"
+            | "/api/engine/model-profile"
+            | "/api/models/settings"
+            | "/api/native/settings"
+            | "/api/settings"
+    ) {
+        return PlanRoutePolicy::Allow;
+    }
+
+    if method == "POST" && matches!(path, "/api/engine/start" | "/api/engine/stop" | "/api/models/unload") {
+        return PlanRoutePolicy::Allow;
+    }
+    if method == "POST" && matches!(path, "/api/sessions/save" | "/api/turn/versions/save") {
+        return PlanRoutePolicy::Allow;
+    }
+    if method == "POST"
+        && matches!(
+            path,
+            "/api/run/settings/save"
+                | "/api/vault/write"
+                | "/api/vault/rename"
+                | "/api/vault/delete"
+                | "/api/vault/toggle"
+                | "/api/vault/touch"
+        )
+    {
+        return PlanRoutePolicy::InspectBody;
+    }
+
+    if let Some(tool) = plan_mode_request_tool(method, path, &[]) {
+        if !is_tool_allowed_in_plan_mode(&tool) {
+            return PlanRoutePolicy::DenyTool(tool);
+        }
+    }
+    PlanRoutePolicy::DenyRefused
+}
+
+/// Resolve Group D after the raw body has arrived. Empty, malformed and non-object JSON fail closed.
+pub(crate) fn plan_mode_body_policy(path: &str, body: &[u8]) -> PlanRoutePolicy {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return PlanRoutePolicy::DenyRefused;
+    };
+    if !value.is_object() {
+        return PlanRoutePolicy::DenyRefused;
+    }
+    if !ai_tool_context(&value) {
+        return PlanRoutePolicy::Allow;
+    }
+    let tool = match path {
+        "/api/vault/write" => "vault_write",
+        "/api/vault/rename" => "vault_rename",
+        "/api/vault/delete" => "vault_delete",
+        "/api/vault/toggle" => "vault_toggle",
+        "/api/vault/touch" => "vault_touch",
+        _ => return PlanRoutePolicy::DenyRefused,
+    };
+    PlanRoutePolicy::DenyTool(String::from(tool))
+}
+
+/// Whether the run store holds Plan mode right now. A missing file is Build mode, but a corrupt or
+/// unreadable store is fail-closed. Mode spelling is trimmed and ASCII case-insensitive like the CLI.
+pub(crate) fn plan_mode_active(state: &AppState) -> bool {
+    crate::compat::is_plan_mode_active(&state.data_dir)
 }
 
 /// Strip the Plan-banned tool schemas from a payload, keeping strict alphabetical order (the KV
@@ -6133,16 +6706,18 @@ pub(crate) fn prune_plan_mode_tools(obj: &mut serde_json::Map<String, Value>) {
     obj.insert(String::from(TOOLS_KEY), Value::Array(kept));
 }
 
+/// The shared 403 value keeps direct sandbox callers and HTTP callers on the same contract.
+pub(crate) fn plan_mode_refusal_value(path: &str) -> Value {
+    serde_json::json!({
+        "status": "error",
+        "error": "plan mode",
+        "reason": format!("the run is in Plan mode, which is read-only: {path} changes something on this machine, so the host refuses it. Switch the run to Build mode to run it.")
+    })
+}
+
 /// The chokepoint's refusal for a Plan-banned door: one sentence, the mode named, the door named.
 pub(crate) fn plan_mode_refused(path: &str) -> Response<BoxBody> {
-    json(
-        serde_json::json!({
-            "status": "error",
-            "error": "plan mode",
-            "reason": format!("the run is in Plan mode, which is read-only: {path} changes something on this machine, so the host refuses it. Switch the run to Build mode to run it.")
-        }),
-        StatusCode::FORBIDDEN,
-    )
+    json(plan_mode_refusal_value(path), StatusCode::FORBIDDEN)
 }
 
 /// UI Overhaul 4: the plain-chat Frame 0 gate. A window whose stored tool list is empty has every
@@ -6493,6 +7068,70 @@ mod mention_tests {
         let body = serde_json::json!({ "path": abs }).to_string();
         let (_value, status) = mention_read(&state, body.as_bytes());
         assert_eq!(status, StatusCode::FORBIDDEN, "an absolute path outside the root is refused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_save_writes_atomic_blobs_and_manifest_without_temp_residue() {
+        let (dir, state) = temp_state("checkpoint-atomic");
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        store_workspace_root(&state, workspace.to_str().expect("workspace path")).expect("workspace root");
+        let file = workspace.join("a.txt");
+        std::fs::write(&file, b"after").expect("current bytes");
+        state.cow.lock().expect("cow").current.insert(
+            String::from("a"),
+            CowEntry {
+                path: file.clone(),
+                original: Some(b"before".to_vec()),
+                written: Some(b"after".to_vec()),
+            },
+        );
+        let id = save_turn_checkpoint(&state, None).expect("checkpoint id");
+        let checkpoint = checkpoint_root(&state).join(&id);
+        let manifest: Value = serde_json::from_slice(&std::fs::read(checkpoint.join("manifest.json")).expect("manifest")).expect("manifest json");
+        assert_eq!(manifest["files"].as_array().map(Vec::len), Some(1));
+        let sha = sha_hex(b"before");
+        assert_eq!(std::fs::read(checkpoint.join(format!("{sha}.bin"))).expect("original blob"), b"before");
+        for entry in std::fs::read_dir(&checkpoint).expect("checkpoint entries") {
+            let name = entry.expect("entry").file_name().to_string_lossy().to_string();
+            assert!(!name.contains(".tmp."), "atomic temp files are cleaned up: {name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_restore_rolls_back_partial_writes_and_reports_errors() {
+        let (dir, state) = temp_state("checkpoint-rollback");
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        store_workspace_root(&state, workspace.to_str().expect("workspace path")).expect("workspace root");
+        let first = workspace.join("a.txt");
+        let second = workspace.join("b.txt");
+        std::fs::write(&first, b"changed-a").expect("first current bytes");
+        std::fs::write(&second, b"changed-b").expect("second current bytes");
+        let checkpoint = checkpoint_root(&state).join("ckpt-test");
+        std::fs::create_dir_all(&checkpoint).expect("checkpoint folder");
+        let first_sha = sha_hex(b"original-a");
+        let second_sha = sha_hex(b"original-b");
+        crate::compat::atomic_write_bytes(&checkpoint.join(format!("{first_sha}.bin")), b"original-a").expect("first blob");
+        crate::compat::atomic_write_bytes(&checkpoint.join(format!("{second_sha}.bin")), b"original-b").expect("second blob");
+        let manifest = serde_json::json!({
+            "id": "ckpt-test",
+            "files": [
+                { "path": first.to_string_lossy(), "origSha": first_sha, "afterSha": first_sha },
+                { "path": second.to_string_lossy(), "origSha": second_sha, "afterSha": second_sha }
+            ],
+            "chat": null
+        });
+        crate::compat::atomic_write_file(&checkpoint.join("manifest.json"), &manifest.to_string()).expect("manifest");
+        std::fs::remove_file(checkpoint.join(format!("{second_sha}.bin"))).expect("force second blob failure");
+        let (value, status) = restore_checkpoint(&state, "ckpt-test", "files");
+        assert_ne!(status, StatusCode::OK);
+        assert_eq!(value["ok"], serde_json::json!(false));
+        assert!(value["errors"].as_array().is_some_and(|errors| !errors.is_empty()));
+        assert_eq!(std::fs::read(&first).expect("rolled back first file"), b"changed-a");
+        assert_eq!(std::fs::read(&second).expect("untouched second file"), b"changed-b");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -47,6 +47,7 @@ pub fn offload_block(
     scan: Option<&ModelScan>,
     over_vram: bool,
     vram_room_mib: u64,
+    gpu_present: bool,
     footprint_bytes: u64,
     free_ram_bytes: u64,
     overrides: &LaunchOverrides,
@@ -200,12 +201,9 @@ pub fn offload_block(
         args.push(String::from("--no-cache-idle-slots"));
         notes.push(String::from("--no-cache-idle-slots rides: external V1 inference keeps slot 0 warm"));
     }
-    // P2-4: the fully-card-resident predicate, from the same measured numbers the -ot pins above
-    // use. Every pin is gated on over_vram, so a parsed shard set that fits the card's room - which
-    // already holds back the KV and compute reserve - emits no offload and runs end to end under
-    // the -ngl above. `vram_room_mib > 0` says a card was measured, so a CPU-only host is never
-    // mistaken for one, and a scan-less launch is never claimed either.
-    let fully_vram_resident = vram_room_mib > 0 && scan.is_some() && !over_vram && !override_emitted;
+    // P2-4: the fully-card-resident predicate. GPU presence is separate from free room: no GPU is
+    // a CPU plan, while a present GPU with zero free MiB is an over-VRAM plan, not a resident one.
+    let fully_vram_resident = gpu_present && scan.is_some() && !over_vram && !override_emitted;
     // The load-mode and lazy-mode block, the retired --no-mmap pin's modern successor.
     load_mode_block(args, notes, help, overrides, scan, over_vram, free_ram_bytes, fit_off, fully_vram_resident);
     // Direct callers of this block get the same final disk-cache wall as the full plan builder.

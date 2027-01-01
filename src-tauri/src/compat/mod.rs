@@ -27,13 +27,19 @@ mod themes;
 // The settings the window paints live in one file on disk; the prompt pass reads them back through this
 // alias so a stored preference (how pictures are read, how often frames are sampled) is what the host acts
 // on rather than a guess repeated at every layer.
-pub(crate) use prefs::{merge_write as prefs_merge_write, read as prefs_snapshot};
+pub(crate) use prefs::{
+    merge_write as prefs_merge_write,
+    read as prefs_snapshot,
+    timeout_seconds as pref_timeout_seconds,
+    DEFAULT_RESPONSE_TIMEOUT_SEC,
+    DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
+};
 #[cfg(test)]
 mod tests;
 
 pub use catalog::{catalog, display_path, library, model_paths_add, model_paths_remove, model_paths_view, models_roots, purge_ghost_model_paths, resolve_weights, scan_models, strip_verbatim_prefix};
 pub use storage::{
-    atomic_write_file, delete_message, delete_schema, delete_instruction, edit_message, export_session, image_models, import_session, load_profile, load_instruction,
+    atomic_write_bytes, atomic_write_file, delete_message, delete_schema, delete_instruction, edit_message, export_session, image_models, import_session, load_profile, load_instruction,
     load_schema, memories, memory_index, patch_session_meta, projects, projects_write, providers, rename_session, purge_stale_write_temps, save_memory,
     install_skill_checked, save_schema, save_session, save_instruction, schemas, search, sessions, setup, skills, skill_folders, skill_meta_from_body, skill_names, skill_state, tasks,
     workspaces, instructions,
@@ -44,6 +50,7 @@ use storage::{create_skill, delete_session, delete_skill, log_tail, read_session
 /* Wave 4: the run store's reader travels as its own re-export so the Plan / Build law in
    api::tools can read the mode through the same door the run-settings door writes it. */
 pub use storage::run_settings;
+pub(crate) use storage::{is_plan_mode_active, with_build_mode_write_gate};
 
 pub(crate) use storage::session_path;
 #[cfg(test)]
@@ -206,6 +213,84 @@ fn active_launch_config(state: &AppState) -> Option<Value> {
     running.as_ref().map(|running| engine::read_json(&running.config_path)).filter(|cfg| cfg.is_object())
 }
 
+pub(crate) fn reparse_decision(is_symlink: bool, is_reparse_point: bool) -> bool {
+    is_symlink || is_reparse_point
+}
+
+pub(crate) fn path_is_reparse(path: &Path, meta: &std::fs::Metadata) -> bool {
+    reparse_decision(meta.file_type().is_symlink(), crate::win::is_reparse_point(path))
+}
+
+pub(crate) fn valid_sidecar_shape(name: &str) -> bool {
+    !name.is_empty()
+        && !name.chars().any(|ch| ch.is_control() || matches!(ch, '?' | '*' | '"' | '<' | '>' | '|'))
+        && crate::path_gate::validate_shape(name).is_ok()
+}
+
+fn sidecar_name_is_bare(name: &str) -> bool {
+    name == "mock" || (!name.contains('/') && !name.contains('\\') && !name.contains(':'))
+}
+
+pub(crate) fn confined_model_parts(exe_dir: &Path, data_dir: &Path, path: &Path) -> Option<Vec<PathBuf>> {
+    let mut roots = engine::confined_model_roots(exe_dir, data_dir, &models_roots(exe_dir, data_dir));
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        roots.push(parent.to_path_buf());
+    }
+    engine::gguf::shard_group_with_validator(path, |candidate| {
+        engine::confined_model_candidate(&roots, data_dir, candidate)
+    })
+}
+
+pub(crate) fn confined_model_path(exe_dir: &Path, data_dir: &Path, raw: &str) -> Option<PathBuf> {
+    if !valid_sidecar_shape(raw) {
+        return None;
+    }
+    let path = engine::resolve_launch_model_path(exe_dir, data_dir, raw)?;
+    confined_model_parts(exe_dir, data_dir, &path)?;
+    Some(path)
+}
+
+fn sidecar_model_value(exe_dir: &Path, data_dir: &Path, name: &str, resolve_path: bool) -> Option<String> {
+    if !valid_sidecar_shape(name) {
+        return None;
+    }
+    if sidecar_name_is_bare(name) {
+        return Some(name.to_string());
+    }
+    let path = confined_model_path(exe_dir, data_dir, name)?;
+    if resolve_path {
+        Some(strip_verbatim_prefix(&path.display().to_string()))
+    } else {
+        Some(name.to_string())
+    }
+}
+
+pub(crate) fn confined_weights_gib(exe_dir: &Path, data_dir: &Path, raw: &str) -> f64 {
+    if raw.is_empty() {
+        return 0.0;
+    }
+    let Some(path) = engine::resolve_launch_model_path(exe_dir, data_dir, raw) else {
+        return 0.0;
+    };
+    let Some(parts) = confined_model_parts(exe_dir, data_dir, &path) else {
+        return 0.0;
+    };
+    let mut total = 0u64;
+    for part in parts {
+        let Ok(meta) = std::fs::symlink_metadata(&part) else {
+            return 0.0;
+        };
+        if !meta.is_file() || path_is_reparse(&part, &meta) {
+            return 0.0;
+        }
+        total = match total.checked_add(meta.len()) {
+            Some(total) => total,
+            None => return 0.0,
+        };
+    }
+    total as f64 / (1024.0 * 1024.0 * 1024.0)
+}
+
 fn declared_context(cfg: &Value) -> Option<u64> {
     cfg.get("ctx_size").and_then(Value::as_u64)
         .or_else(|| arg_u64(cfg, "--max-context"))
@@ -222,7 +307,8 @@ fn cap_reported_context(declared: u64) -> u64 {
 /// The model path in the actual launch record, when an engine is running. The sidecar is written
 /// with the final argv, so it is the authoritative source for the active context and profile.
 pub(crate) fn active_model_path(state: &AppState) -> Option<String> {
-    active_launch_config(state)?.get("model").and_then(Value::as_str).map(str::to_string)
+    let name = active_launch_config(state)?.get("model").and_then(Value::as_str)?.to_string();
+    sidecar_model_value(&state.exe_dir, &state.data_dir, &name, false)
 }
 
 /// The context ceiling this engine actually serves: the final launch argv when a tree is running,
@@ -366,7 +452,7 @@ fn engine_up(state: &AppState) -> bool {
 }
 
 /// The weights file the running engine was raised with, read back from the sidecar config it wrote.
-fn loaded_model(data_dir: &Path) -> Option<String> {
+fn loaded_model(exe_dir: &Path, data_dir: &Path) -> Option<String> {
     let path = engine::sidecar_path(data_dir, engine::engine_port());
     let text = std::fs::read_to_string(&path).ok()?;
     let cfg: Value = serde_json::from_str(&text).ok()?;
@@ -376,14 +462,7 @@ fn loaded_model(data_dir: &Path) -> Option<String> {
        back to the clean "no model loaded" state instead of painting a name the disk cannot back.
        The mock engine names itself and carries no weights, so it is exempt; a bare id with no path
        separator is an id, not a file claim, and passes through untouched. */
-    if name == "mock" || (!name.contains('/') && !name.contains('\\')) {
-        return Some(name);
-    }
-    if Path::new(&name).is_file() {
-        Some(name)
-    } else {
-        None
-    }
+    sidecar_model_value(exe_dir, data_dir, &name, true)
 }
 
 /// The KV cache the engine on this port is actually holding, in GiB, plus whether it was measured.
@@ -403,7 +482,13 @@ fn live_kv_cache(state: &AppState) -> (f64, bool) {
     let Ok(cfg) = serde_json::from_str::<Value>(&text) else {
         return (0.0, false);
     };
-    engine::kv_cache_gib(&cfg, engine::sidecar_model(&cfg).as_deref().unwrap_or(""))
+    let Some(name) = engine::sidecar_model(&cfg) else {
+        return (0.0, false);
+    };
+    let Some(path) = confined_model_path(&state.exe_dir, &state.data_dir, &name) else {
+        return (0.0, false);
+    };
+    engine::kv_cache_gib(&cfg, path.to_string_lossy().as_ref())
 }
 fn phase_word(state: &AppState) -> &'static str {
     match status_of(state).phase {
@@ -522,7 +607,8 @@ pub fn monitor(state: &AppState) -> Value {
     let em = engine_metrics();
     // Measured, not remembered: the weights of the model this engine was raised with, the KV the
     // launch is going to cost, and the commit charge Windows still has room for.
-    let weights = engine::weights_gib(loaded_model(&state.data_dir).unwrap_or_default().as_str());
+    let loaded = loaded_model(&state.exe_dir, &state.data_dir).unwrap_or_default();
+    let weights = confined_weights_gib(&state.exe_dir, &state.data_dir, &loaded);
     let kv = kv_split(state);
     let (commit_total_mb, commit_free_mb) = hardware::commit_mb();
     let commit_total = commit_total_mb as f64 / 1024.0;
@@ -880,7 +966,7 @@ pub fn native(state: &AppState) -> Value {
     }
     let status = status_of(state);
     let models = scan_models(&state.exe_dir, &state.data_dir);
-    let loaded = loaded_model(&state.data_dir);
+    let loaded = loaded_model(&state.exe_dir, &state.data_dir);
     let ceiling = context_max(state);
     let ladder = context_ladder(state);
     let roots = models_roots(&state.exe_dir, &state.data_dir);
@@ -930,8 +1016,8 @@ pub fn native(state: &AppState) -> Value {
             // No expert cache is claimed here, so experts_gb stays 0 rather than inventing a second
             // pile of gigabytes. The bundle's own memory reader prefers `memory_gb`; without it it
             // falls back to `experts_gb + 1`, which printed "1 GB RAM + VRAM" for a 23 GB model.
-            "ram_needed_gb": round1(engine::weights_gib(model.path.as_str())),
-            "memory_gb": round1(engine::weights_gib(model.path.as_str())),
+            "ram_needed_gb": round1(model.bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+            "memory_gb": round1(model.bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
             "mem_total": true,
             "experts_gb": 0.0,
             "on_this_pc": null,
@@ -1990,8 +2076,8 @@ pub fn handle(method: &str, path: &str, body: Value, state: &AppState) -> Option
         // The view choices: zoom, log follow, clock format, pins, the recent/memories switches, and the
         // cue switches. ./compat/prefs.rs owns the file they live in, so a browser profile holds none of
         // them and a wiped cache forgets nothing.
-        ("GET", "/api/ui/settings") => Some(prefs::ui_view(state)),
-        ("POST", "/api/ui/settings") => Some(prefs::ui_save(body, state)),
+        ("GET", "/api/ui/settings") | ("GET", "/api/prefs") => Some(prefs::ui_view(state)),
+        ("POST", "/api/ui/settings") | ("POST", "/api/prefs") => Some(prefs::ui_save(body, state)),
         // The updates check is answered natively now (api/mod.rs): the real manifest diff replaces the
         // hard-coded "no updates" body this door used to stand in with.
         // The bundle reads `chats` off this answer and maps each chat's pending call ids. A body

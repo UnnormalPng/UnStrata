@@ -27,10 +27,13 @@ use serde_json::{json, Value};
 
 const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 const MB: f64 = 1024.0 * 1024.0;
-/// The plausible span of a real card's dedicated memory, in MB: 256 MB to 64 GB. A reading outside
-/// it is a bad read or an integrated adapter with nothing dedicated, never a card to budget against.
+/// The plausible span of a real card's memory, in MB: 256 MB to 1024 GiB. The upper bound is a
+/// corruption guard, not a product ceiling: 96/128/192 GiB workstation cards and unified-memory
+/// APUs remain representable, while an overflowing driver reading is rejected.
 const VRAM_MIN_MB: f64 = 256.0;
-const VRAM_MAX_MB: f64 = 65_536.0;
+const VRAM_MAX_MB: f64 = 1_048_576.0;
+const VRAM_MIN_MIB: u64 = 256;
+const VRAM_MAX_MIB: u64 = 1_048_576;
 /// NVML answers 0 or refuses init on the very first call while the driver is still cold. The probe
 /// repeats a few times before DXGI is consulted; a failure is never remembered, so a cold first call
 /// cannot leave the launch budgeting against a card of 0 MiB.
@@ -241,6 +244,7 @@ type PcieThroughputFn = unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -
 
 extern "system" {
     fn GetNativeSystemInfo(info: *mut NativeSystemInfo);
+    fn GetActiveProcessorGroupCount() -> u16;
 }
 
 #[repr(C)]
@@ -331,6 +335,69 @@ type GetAdapterDesc1Fn = unsafe extern "system" fn(*mut c_void, *mut AdapterDesc
 type QueryVideoMemoryInfoFn = unsafe extern "system" fn(*mut c_void, c_uint, c_uint, *mut VideoMemoryInfo) -> c_int;
 type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> c_int;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GpuSource {
+    Nvml,
+    Dxgi,
+}
+
+/// One complete reading from one probe source. Fields are never borrowed from another source for
+/// the same card. `unified` marks the DXGI fallback for an APU with no dedicated VRAM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GpuCandidate {
+    source: GpuSource,
+    index: usize,
+    name: String,
+    vendor: String,
+    vendor_id: u32,
+    total_mib: u64,
+    used_mib: u64,
+    free_mib: u64,
+    unified: bool,
+    software: bool,
+}
+
+fn gpu_candidate_valid(candidate: &GpuCandidate) -> bool {
+    let plausible_size = candidate.total_mib == 0
+        || (VRAM_MIN_MIB..=VRAM_MAX_MIB).contains(&candidate.total_mib);
+    plausible_size
+        && candidate.total_mib <= VRAM_MAX_MIB
+        && candidate.used_mib <= candidate.total_mib
+        && candidate.free_mib <= candidate.total_mib
+        && !candidate.software
+        && candidate.vendor_id != 0x1414
+        && !candidate.name.to_ascii_lowercase().contains("microsoft basic render driver")
+        && !candidate.name.trim().is_empty()
+}
+
+/// Select whole readings only. A usable NVML reading wins as a complete NVML reading; DXGI is
+/// considered only when NVML has no usable reading. Within one source, dedicated cards precede
+/// unified fallbacks, then larger VRAM, then the stable adapter index breaks ties.
+fn select_gpu_candidate(candidates: &[GpuCandidate]) -> Option<GpuCandidate> {
+    let nvml = candidates.iter().any(|candidate| {
+        candidate.source == GpuSource::Nvml
+            && gpu_candidate_valid(candidate)
+            && candidate.total_mib > 0
+    });
+    candidates
+        .iter()
+        .filter(|candidate| {
+            gpu_candidate_valid(candidate)
+                && (if nvml {
+                    candidate.source == GpuSource::Nvml
+                } else {
+                    candidate.source == GpuSource::Dxgi
+                })
+        })
+        .min_by(|left, right| {
+            left.unified
+                .cmp(&right.unified)
+                .then_with(|| right.total_mib.cmp(&left.total_mib))
+                .then_with(|| left.index.cmp(&right.index))
+        })
+        .cloned()
+}
+
 /// The discrete adapter DXGI can see: its name, its dedicated VRAM in MB and its vendor id.
 /// `None` when dxgi.dll is missing or no adapter answers a plausible card - never a fabricated card.
 ///
@@ -344,7 +411,7 @@ unsafe fn dxgi_gpu() -> Option<(String, u64, u32)> {
         return None;
     }
     let make = sym::<CreateDXGIFactory1Fn>(lib, b"CreateDXGIFactory1\0");
-    let mut best: Option<(String, u64, u32)> = None;
+    let mut candidates = Vec::new();
     if let Some(make) = make {
         let mut factory: *mut c_void = ptr::null_mut();
         if make(&IID_IDXGIFACTORY1, &mut factory) == 0 && !factory.is_null() {
@@ -382,39 +449,47 @@ unsafe fn dxgi_gpu() -> Option<(String, u64, u32)> {
                     flags: 0,
                 };
                 if get_desc(adapter, &mut desc) == 0 {
-                    let bytes = desc.dedicated_video_memory;
-                    let mut mb = bytes as f64 / MB;
-                    if !(VRAM_MIN_MB..=VRAM_MAX_MB).contains(&mb) {
-                        // The descriptor left no usable size. QueryVideoMemoryInfo answers the LOCAL
-                        // segment in `SIZE_T`, which survives the 32-bit truncation the descriptor
-                        // suffers, so it is the second honest reading of the card's own memory.
+                    let name = String::from_utf16_lossy(&desc.description)
+                        .trim_end_matches('\0')
+                        .trim()
+                        .to_string();
+                    let software = desc.flags & (ADAPTER_FLAG_SOFTWARE | ADAPTER_FLAG_REMOTE) != 0
+                        || desc.vendor_id == 0x1414
+                        || name.to_ascii_lowercase().contains("microsoft basic render driver");
+                    let dedicated_mb = desc.dedicated_video_memory as f64 / MB;
+                    let shared_mb = desc.shared_system_memory as f64 / MB;
+                    let mut mb = if desc.dedicated_video_memory > 0 { dedicated_mb } else { shared_mb };
+                    let unified = desc.dedicated_video_memory == 0;
+                    // QueryVideoMemoryInfo uses SIZE_T and is a same-source fallback when the
+                    // descriptor is truncated or has no usable size. It never supplies NVML fields.
+                    if mb == 0.0 || !(VRAM_MIN_MB..=VRAM_MAX_MB).contains(&mb) {
                         let mut info = VideoMemoryInfo {
                             budget: 0,
                             current_usage: 0,
                             available_for_reservation: 0,
                             current_reservation: 0,
                         };
-                        // Node 0 is the only node a single-card machine has.
                         if query_memory(adapter, 0, SEGMENT_LOCAL, &mut info) == 0 {
                             mb = info.budget as f64 / MB;
                         }
                     }
-                    // A plausible card is between 256 MB and 64 GB. Anything outside that range is a
-                    // bad read; a software or remote adapter is not a card this machine can spend.
-                    let real_adapter = desc.flags & (ADAPTER_FLAG_SOFTWARE | ADAPTER_FLAG_REMOTE) == 0;
-                    if real_adapter && (VRAM_MIN_MB..=VRAM_MAX_MB).contains(&mb) {
-                        let name = String::from_utf16_lossy(&desc.description)
-                            .trim_end_matches('\0')
-                            .trim()
-                            .to_string();
-                        let bigger = match &best {
-                            Some((_, previous, _)) => mb > *previous as f64,
-                            None => true,
-                        };
-                        if !name.is_empty() && bigger {
-                            best = Some((name, mb.round() as u64, desc.vendor_id));
-                        }
-                    }
+                    let total_mib = if !mb.is_finite() || mb < 0.0 {
+                        u64::MAX
+                    } else {
+                        mb.round() as u64
+                    };
+                    candidates.push(GpuCandidate {
+                        source: GpuSource::Dxgi,
+                        index: index as usize,
+                        name,
+                        vendor: vendor_of(desc.vendor_id).to_string(),
+                        vendor_id: desc.vendor_id,
+                        total_mib,
+                        used_mib: 0,
+                        free_mib: 0,
+                        unified,
+                        software,
+                    });
                 }
                 release(adapter);
             }
@@ -422,7 +497,7 @@ unsafe fn dxgi_gpu() -> Option<(String, u64, u32)> {
         }
     }
     FreeLibrary(lib);
-    best
+    select_gpu_candidate(&candidates).map(|candidate| (candidate.name, candidate.total_mib, candidate.vendor_id))
 }
 
 /// The vendor behind a DXGI vendor id. Unknown ids answer `unknown`, never a guessed NVIDIA.
@@ -527,6 +602,14 @@ fn cpu_brand_cpuid() -> Option<String> {
     None
 }
 
+/// One physical core's Windows processor group and logical-processor mask. A group other than zero
+/// needs group-aware affinity APIs and is therefore not eligible for the legacy single-mask path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoreTopology {
+    pub group: u16,
+    pub mask: u64,
+}
+
 /// Physical cores and logical threads from `GetLogicalProcessorInformationEx(RelationAll)`.
 ///
 /// The plain `GetLogicalProcessorInformation` was tried first and rejected: on this host its
@@ -598,6 +681,84 @@ pub fn cpu_geometry() -> (u32, u32, bool) {
         // The topology walk gave nothing trustworthy: the logical count is still a real kernel
         // reading, so cores fall back to it and the payload says the topology is not known.
         (logical, logical, false)
+    }
+}
+
+/// Read only topology that is safe for the legacy one-mask affinity API. Multiple processor groups,
+/// more than 64 logical processors, inconsistent records, or a count mismatch all return None; the
+/// caller then leaves affinity unchanged instead of guessing a bit position.
+pub fn cpu_affinity_topology() -> Option<Vec<CoreTopology>> {
+    extern "system" {
+        fn GetLogicalProcessorInformationEx(relation: u32, buffer: *mut u8, return_length: *mut u32) -> c_int;
+    }
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    const MASK_OFFSET: usize = 32;
+    const GROUP_OFFSET: usize = 40;
+    unsafe {
+        // The legacy SetProcessAffinityMask API addresses one 64-bit processor group. Do not
+        // truncate a multi-group machine to whichever group happens to be reported first.
+        if GetActiveProcessorGroupCount() != 1 {
+            return None;
+        }
+        let mut len = 0u32;
+        GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, ptr::null_mut(), &mut len);
+        if len < 42 {
+            return None;
+        }
+        let mut buffer = vec![0u8; len as usize];
+        if GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buffer.as_mut_ptr(), &mut len) == 0 {
+            return None;
+        }
+        let mut info = NativeSystemInfo {
+            processor_architecture: 0,
+            page_size: 0,
+            minimum_application_address: 0,
+            maximum_application_address: 0,
+            active_processor_mask: 0,
+            number_of_processors: 0,
+            processor_type: 0,
+            allocation_granularity: 0,
+            reserved: 0,
+        };
+        GetNativeSystemInfo(&mut info);
+        let logical = info.number_of_processors as usize;
+        if logical == 0 || logical > 64 {
+            return None;
+        }
+        let mut cores = Vec::new();
+        let mut threads = 0usize;
+        let mut pos = 0usize;
+        while pos < len as usize {
+            if pos + 8 > len as usize {
+                return None;
+            }
+            let relation = u32::from_le_bytes(buffer[pos..pos + 4].try_into().ok()?);
+            let size = u32::from_le_bytes(buffer[pos + 4..pos + 8].try_into().ok()?) as usize;
+            if size < 8 || pos + size > len as usize {
+                return None;
+            }
+            if relation == RELATION_PROCESSOR_CORE {
+                if size < GROUP_OFFSET + 2 {
+                    return None;
+                }
+                let mask = u64::from_le_bytes(
+                    buffer[pos + MASK_OFFSET..pos + MASK_OFFSET + 8].try_into().ok()?,
+                );
+                let group = u16::from_le_bytes(
+                    buffer[pos + GROUP_OFFSET..pos + GROUP_OFFSET + 2].try_into().ok()?,
+                );
+                if group != 0 || mask == 0 {
+                    return None;
+                }
+                threads += mask.count_ones() as usize;
+                cores.push(CoreTopology { group, mask });
+            }
+            pos += size;
+        }
+        if cores.is_empty() || threads != logical || threads > 64 {
+            return None;
+        }
+        Some(cores)
     }
 }
 
@@ -673,6 +834,16 @@ pub fn total_ram_gib() -> f64 {
 /// keeping a card of 0 MiB for the life of the process.
 static VRAM_MIB: OnceLock<u64> = OnceLock::new();
 
+/// Whether any hardware adapter is present, independently of how much free VRAM remains. NVML
+/// presence is an NVIDIA adapter fact; DXGI is used for other vendors and for a zero-size reading.
+/// This keeps "no GPU" distinct from "GPU present, zero MiB room" for the planner.
+pub fn gpu_present() -> bool {
+    if cuda_available() {
+        return true;
+    }
+    unsafe { dxgi_gpu().is_some() }
+}
+
 /// Dedicated VRAM of the card this machine has, in MiB, measured exactly the way `snapshot()`
 /// measures it: NVML first (the driver's own number, retried while the driver is cold), DXGI second.
 /// Reading only DXGI was the bug - its descriptor truncates on cards above 4 GiB and its adapter 0
@@ -681,8 +852,8 @@ static VRAM_MIB: OnceLock<u64> = OnceLock::new();
 ///
 /// A real size is remembered, a zero never is: the `OnceLock` is filled only by a positive
 /// measurement, so a cold first probe that found nothing stays probeable and the next call measures
-/// again instead of keeping a card of 0 MiB forever. `0` means nothing describes a card; the reserve
-/// treats that as "no GPU", never as a card of some nominal size.
+/// again instead of keeping a card of 0 MiB forever. `0` means no positive size was measured; use
+/// `gpu_present()` for adapter presence rather than treating zero as proof of no GPU.
 pub fn gpu_vram_mib() -> u64 {
     if let Some(measured) = VRAM_MIB.get() {
         return *measured;
@@ -694,8 +865,8 @@ pub fn gpu_vram_mib() -> u64 {
     measured
 }
 
-/// One measurement pass: NVML with retries, then the discrete DXGI adapter. Nothing is remembered
-/// here - `gpu_vram_mib` decides what may be cached.
+/// One measurement pass: NVML with retries, then DXGI. Nothing is remembered here -
+/// `gpu_vram_mib` decides what may be cached.
 fn probe_vram_mib() -> u64 {
     unsafe {
         for attempt in 0..NVML_PROBE_ATTEMPTS {
@@ -765,7 +936,7 @@ unsafe fn dxgi_gpu_live() -> (u64, u64) {
         return (0, 0);
     }
     let make = sym::<CreateDXGIFactory1Fn>(lib, b"CreateDXGIFactory1\0");
-    let mut best: (u64, u64) = (0, 0);
+    let mut candidates = Vec::new();
     if let Some(make) = make {
         let mut factory: *mut c_void = ptr::null_mut();
         if make(&IID_IDXGIFACTORY1, &mut factory) == 0 && !factory.is_null() {
@@ -794,7 +965,13 @@ unsafe fn dxgi_gpu_live() -> (u64, u64) {
                     flags: 0,
                 };
                 if get_desc(adapter, &mut desc) == 0 {
-                    let real_adapter = desc.flags & (ADAPTER_FLAG_SOFTWARE | ADAPTER_FLAG_REMOTE) == 0;
+                    let name = String::from_utf16_lossy(&desc.description)
+                        .trim_end_matches('\0')
+                        .trim()
+                        .to_ascii_lowercase();
+                    let real_adapter = desc.flags & (ADAPTER_FLAG_SOFTWARE | ADAPTER_FLAG_REMOTE) == 0
+                        && desc.vendor_id != 0x1414
+                        && !name.contains("microsoft basic render driver");
                     if real_adapter {
                         let mut info = VideoMemoryInfo {
                             budget: 0,
@@ -806,9 +983,18 @@ unsafe fn dxgi_gpu_live() -> (u64, u64) {
                         if query_memory(adapter, 0, SEGMENT_LOCAL, &mut info) == 0 {
                             let budget = (info.budget as f64 / MB).round() as u64;
                             let current = (info.current_usage as f64 / MB).round() as u64;
-                            if budget > best.0 {
-                                best = (budget, current);
-                            }
+                            candidates.push(GpuCandidate {
+                                source: GpuSource::Dxgi,
+                                index: index as usize,
+                                name,
+                                vendor: vendor_of(desc.vendor_id).to_string(),
+                                vendor_id: desc.vendor_id,
+                                total_mib: budget,
+                                used_mib: current.min(budget),
+                                free_mib: budget.saturating_sub(current),
+                                unified: desc.dedicated_video_memory == 0,
+                                software: false,
+                            });
                         }
                     }
                 }
@@ -818,7 +1004,9 @@ unsafe fn dxgi_gpu_live() -> (u64, u64) {
         }
     }
     FreeLibrary(lib);
-    best
+    select_gpu_candidate(&candidates)
+        .map(|candidate| (candidate.total_mib, candidate.used_mib))
+        .unwrap_or((0, 0))
 }
 
 /// (free GB, total GB) of the volume a folder lives on, from GetDiskFreeSpaceExW. The model
@@ -956,7 +1144,7 @@ pub fn process_load_percent(pid: u32) -> f64 {
 
 /// NVML read-out. Every symbol is optional: a missing one drops that field, it never zeroes the
 /// GPU block, because the declared GPU facts stay in the payload either way.
-unsafe fn nvml_gpu(lib: *mut c_void) -> serde_json::Value {
+unsafe fn nvml_gpu_at(lib: *mut c_void, index: c_uint) -> serde_json::Value {
     let count_fn = match sym::<CountFn>(lib, b"nvmlDeviceGetCount_v2\0") {
         Some(f) => f,
         None => return serde_json::Value::Null,
@@ -970,7 +1158,7 @@ unsafe fn nvml_gpu(lib: *mut c_void) -> serde_json::Value {
         None => return serde_json::Value::Null,
     };
     let mut handle: *mut c_void = ptr::null_mut();
-    if handle_fn(0, &mut handle) != NVML_OK || handle.is_null() {
+    if handle_fn(index, &mut handle) != NVML_OK || handle.is_null() {
         return serde_json::Value::Null;
     }
 
@@ -1047,6 +1235,46 @@ unsafe fn nvml_gpu(lib: *mut c_void) -> serde_json::Value {
     serde_json::Value::Object(out)
 }
 
+/// Enumerate NVML devices and keep one complete reading. The largest plausible memory total wins;
+/// iteration order breaks ties, so the result is deterministic without matching a DXGI index.
+unsafe fn nvml_gpu(lib: *mut c_void) -> serde_json::Value {
+    let count_fn = match sym::<CountFn>(lib, b"nvmlDeviceGetCount_v2\0") {
+        Some(f) => f,
+        None => return serde_json::Value::Null,
+    };
+    let mut count: c_uint = 0;
+    if count_fn(&mut count) != NVML_OK || count == 0 {
+        return serde_json::Value::Null;
+    }
+    let mut best: Option<(u64, serde_json::Value)> = None;
+    for index in 0..count {
+        let read = nvml_gpu_at(lib, index);
+        let Some(object) = read.as_object() else {
+            continue;
+        };
+        let total = object.get("vramTotalMb").and_then(Value::as_u64).unwrap_or(0);
+        let used = object.get("vramUsedMb").and_then(Value::as_u64).unwrap_or(0);
+        let free = object.get("vramFreeMb").and_then(Value::as_u64).unwrap_or(0);
+        let plausible = (total == 0 || (VRAM_MIN_MIB..=VRAM_MAX_MIB).contains(&total))
+            && total <= VRAM_MAX_MIB
+            && used <= total
+            && free <= total;
+        if !plausible {
+            continue;
+        }
+        let replace = match &best {
+            Some((previous, _)) => total > *previous,
+            None => true,
+        };
+        if replace {
+            let mut object = object.clone();
+            object.insert(String::from("nvmlIndex"), serde_json::json!(index));
+            best = Some((total, serde_json::Value::Object(object)));
+        }
+    }
+    best.map(|(_, value)| value).unwrap_or(serde_json::Value::Null)
+}
+
 /// The full hardware payload for `/api/hardware`. Every number is measured: NVML first, DXGI when
 /// NVML is absent, and `unknown` when neither answers. Nothing here states a machine's spec, so the
 /// same build reports honestly on Intel, AMD, NVIDIA and on 16 GB / 32 GB / 64 GB hosts.
@@ -1066,12 +1294,14 @@ pub fn snapshot_with_kv(kv_cache_gib: f64) -> serde_json::Value {
         if !lib.is_null() {
             let init = sym::<InitFn>(lib, b"nvmlInit_v2\0").map(|f| f()).unwrap_or(-1);
             if init == NVML_OK {
-                gpu_source = "nvml";
                 let read = nvml_gpu(lib);
-                if let Some(obj) = read.as_object() {
-                    gpu = obj.clone();
+                // A complete NVML memory reading is used as a whole. If it is absent or corrupt,
+                // DXGI is a fresh fallback reading; no DXGI field is merged into partial NVML data.
+                if read.as_object().is_some_and(|obj| obj.contains_key("vramTotalMb")) {
+                    gpu_source = "nvml";
+                    gpu = read.as_object().expect("checked NVML object").clone();
+                    gpu.insert(String::from("vendor"), serde_json::json!("nvidia"));
                 }
-                gpu.insert(String::from("vendor"), serde_json::json!("nvidia"));
                 if let Some(shutdown) = sym::<ShutdownFn>(lib, b"nvmlShutdown\0") {
                     shutdown();
                 }
@@ -1097,11 +1327,13 @@ pub fn snapshot_with_kv(kv_cache_gib: f64) -> serde_json::Value {
     // A host whose probe has not run, or has no CLI, keeps the NVML and DXGI numbers above exactly
     // as they were - the probe enriches the reading, it never replaces it with nothing.
     let mut gpu_source_final = gpu_source;
-    if let Some(smi) = smi_cached(15_000) {
-        gpu.insert(String::from("vramTotalMb"), serde_json::json!(smi.vram_total_mb));
-        gpu.insert(String::from("vramUsedMb"), serde_json::json!(smi.vram_used_mb));
-        gpu.insert(String::from("gpuUtilization"), serde_json::json!(smi.util_pct));
-        gpu_source_final = "nvidia-smi";
+    if gpu_source == "nvml" {
+        if let Some(smi) = smi_cached(15_000) {
+            gpu.insert(String::from("vramTotalMb"), serde_json::json!(smi.vram_total_mb));
+            gpu.insert(String::from("vramUsedMb"), serde_json::json!(smi.vram_used_mb));
+            gpu.insert(String::from("gpuUtilization"), serde_json::json!(smi.util_pct));
+            gpu_source_final = "nvidia-smi";
+        }
     }
     // The two percentages every surface binds to: dedicated VRAM used over total, and system RAM
     // used over total. Both are 0 only when the machine truly reports nothing; a card with memory
@@ -1541,7 +1773,7 @@ mod tests {
         assert_eq!(v["budget"]["expertBudgetGiB"].as_f64(), Some(want));
         assert!(v["budget"]["expertBudgetGiB"].as_f64().unwrap() >= EXPERT_FLOOR_GIB, "the expert floor is the engine's minimum, never 0");
         assert!(v["budget"]["expertBudgetGiB"].as_f64().unwrap() <= round2(total), "the ceiling is this machine's own RAM, not a number copied from another PC");
-        assert!((256.0..=65_536.0).contains(&(v["gpu"]["vramTotalMb"].as_u64().unwrap() as f64)) || v["gpuSource"].as_str() == Some("unknown"),
+        assert!((256.0..=VRAM_MAX_MB).contains(&(v["gpu"]["vramTotalMb"].as_u64().unwrap() as f64)) || v["gpuSource"].as_str() == Some("unknown"),
             "a reported card is a plausible size, otherwise the source says unknown");
         assert!(["nvml", "dxgi", "unknown"].contains(&v["gpuSource"].as_str().unwrap_or("unknown")), "the GPU source is named");
         assert_eq!(v["app"]["weightsLoadedByAppAlone"].as_bool(), Some(false));
@@ -1596,7 +1828,7 @@ mod tests {
             Some((name, vram_mb, vendor_id)) => {
                 println!("dxgi_gpu: {name} | {vram_mb} MB | vendor {vendor_id:#06x}");
                 assert!(!name.trim().is_empty(), "a card DXGI names has a name");
-                assert!((256.0..=65_536.0).contains(&(vram_mb as f64)), "the VRAM DXGI reports is plausible: {vram_mb} MB");
+                assert!((256.0..=VRAM_MAX_MB).contains(&(vram_mb as f64)), "the VRAM DXGI reports is plausible: {vram_mb} MB");
                 assert_ne!(vendor_of(vendor_id), "unknown", "the vendor id maps to a real vendor");
             }
         }
@@ -1662,7 +1894,7 @@ mod tests {
         // 0 MiB would freeze the launch budget at the unknown-card value for the whole process.
         let first = gpu_vram_mib();
         assert!(
-            first == 0 || (256..=65_536).contains(&first),
+            first == 0 || (VRAM_MIN_MIB..=VRAM_MAX_MIB).contains(&first),
             "a card is either measured or honestly zero: {first} MiB"
         );
         if first == 0 {
@@ -1670,6 +1902,70 @@ mod tests {
         } else {
             assert_eq!(gpu_vram_mib(), first, "a measured card is remembered, not re-probed every call");
         }
+    }
+
+    fn gpu_test_candidate(
+        source: GpuSource,
+        index: usize,
+        name: &str,
+        vendor_id: u32,
+        total_mib: u64,
+        unified: bool,
+        software: bool,
+    ) -> GpuCandidate {
+        GpuCandidate {
+            source,
+            index,
+            name: String::from(name),
+            vendor: String::from(vendor_of(vendor_id)),
+            vendor_id,
+            total_mib,
+            used_mib: 0,
+            free_mib: 0,
+            unified,
+            software,
+        }
+    }
+
+    #[test]
+    fn vram_bounds_support_workstation_cards_and_reject_overflow() {
+        let card = |total| gpu_test_candidate(GpuSource::Dxgi, 0, "Workstation GPU", 0x10DE, total, false, false);
+        assert!(gpu_candidate_valid(&card(96 * 1024)));
+        assert!(gpu_candidate_valid(&card(128 * 1024)));
+        assert!(gpu_candidate_valid(&card(192 * 1024)));
+        assert!(!gpu_candidate_valid(&card(VRAM_MAX_MIB + 1)));
+        assert!(!gpu_candidate_valid(&card(u64::MAX)));
+    }
+
+    #[test]
+    fn gpu_selection_keeps_nvml_and_dxgi_readings_separate() {
+        let nvml = gpu_test_candidate(GpuSource::Nvml, 0, "NVML card", 0x10DE, 128 * 1024, false, false);
+        let dxgi = gpu_test_candidate(GpuSource::Dxgi, 0, "DXGI card", 0x1002, 64 * 1024, false, false);
+        let selected = select_gpu_candidate(&[nvml.clone(), dxgi.clone()]).expect("NVML reading");
+        assert_eq!(selected.source, GpuSource::Nvml);
+        assert_eq!(selected.name, "NVML card");
+        assert_eq!(selected.total_mib, 128 * 1024);
+        let fallback = select_gpu_candidate(&[dxgi.clone()]).expect("DXGI fallback");
+        assert_eq!(fallback.source, GpuSource::Dxgi);
+        assert_eq!(fallback.name, "DXGI card");
+        let empty_nvml = gpu_test_candidate(GpuSource::Nvml, 0, "Empty NVML card", 0x10DE, 0, false, false);
+        let fallback = select_gpu_candidate(&[empty_nvml, dxgi]).expect("DXGI after empty NVML");
+        assert_eq!(fallback.source, GpuSource::Dxgi, "an unusable NVML reading is not merged with DXGI");
+    }
+
+    #[test]
+    fn gpu_selection_filters_software_and_prefers_discrete_over_unified() {
+        let software = gpu_test_candidate(GpuSource::Dxgi, 0, "Microsoft Basic Render Driver", 0x1414, 999_999, false, true);
+        let igpu = gpu_test_candidate(GpuSource::Dxgi, 1, "Integrated GPU", 0x8086, 64 * 1024, true, false);
+        let dgpu = gpu_test_candidate(GpuSource::Dxgi, 2, "Discrete GPU", 0x1002, 128 * 1024, false, false);
+        let selected = select_gpu_candidate(&[software, igpu, dgpu]).expect("discrete adapter");
+        assert_eq!(selected.name, "Discrete GPU");
+        assert!(!selected.unified);
+        assert!(select_gpu_candidate(&[]).is_none(), "no adapter is not a fabricated card");
+        let unknown = gpu_test_candidate(GpuSource::Dxgi, 0, "Unknown GPU", 0, 32 * 1024, false, false);
+        assert_eq!(select_gpu_candidate(&[unknown]).expect("unknown vendor is still measured").vendor, "unknown");
+        let zero_free = gpu_test_candidate(GpuSource::Dxgi, 0, "Full GPU", 0x10DE, 16 * 1024, false, false);
+        assert_eq!(select_gpu_candidate(&[zero_free]).expect("present GPU").free_mib, 0);
     }
 
     #[test]

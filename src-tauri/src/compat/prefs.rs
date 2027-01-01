@@ -96,7 +96,7 @@ pub fn merge_write(state: &AppState, patch: &Value) -> Result<Value, String> {
 /// else in the file belongs to another owner - the theme id is written by ./themes.rs, the typefaces by
 /// ./fonts.rs - and the launch arguments live with the engine in `engine_config.json` - so this door
 /// never touches them.
-const UI_KEYS: [&str; 56] = [
+const UI_KEYS: [&str; 58] = [
     "uiZoom",
     // Phase UI-1: the monochrome scheme - `dark` or `light`. The window paints its first frame from
     // the browser cache (`unstrata.scheme.v1`) so the canvas never waits on the host, but this file
@@ -192,6 +192,10 @@ const UI_KEYS: [&str; 56] = [
     // refused the write and the field always read back the default - the one number the watch
     // reads had no home. The band below is exactly the pane's own clamp.
     "stallTimeoutS",
+    // Upstream inference budgets. Unlike `stallTimeoutS`, these are read by the host for every
+    // inference request. Zero disables only the wall-clock budget; Stop remains independent.
+    "responseTimeoutSec",
+    "streamIdleTimeoutSec",
     /* The fold state of the dense parameter groups: which collapsible sections the person has
        folded, keyed by section name. An object of booleans - an empty object is a real answer
        (every section open). The host owns it so a second window or a restart keeps the fold the
@@ -205,6 +209,18 @@ const UI_KEYS: [&str; 56] = [
        door, so the file only ever carries a measure a painter reads. */
     "chatReadingWidth",
 ];
+
+pub const DEFAULT_RESPONSE_TIMEOUT_SEC: u64 = 300;
+pub const DEFAULT_STREAM_IDLE_TIMEOUT_SEC: u64 = 120;
+
+/// Resolve one stored timeout without trusting a malformed preference file. Missing and invalid
+/// values use the canonical default; zero is the explicit unlimited setting.
+pub fn timeout_seconds(stored: &Value, key: &str, default: u64) -> u64 {
+    match stored.get(key).and_then(Value::as_u64) {
+        Some(seconds) if seconds == 0 || (5..=3600).contains(&seconds) => seconds,
+        _ => default,
+    }
+}
 
 /// The time formats this release paints; anything else is a format no painter knows how to draw.
 const TIME_FORMATS: [&str; 3] = ["time_day_month_sec", "full_iso", "time_sec"];
@@ -524,6 +540,11 @@ fn acceptable(key: &str, value: &Value) -> bool {
         // off), so the stored figure is always a figure the watch in core.js can act on. A value
         // outside the band is refused rather than clamped at the door.
         "stallTimeoutS" => value.as_f64().is_some_and(|n| (0.0..=600.0).contains(&n)),
+        // Inference budgets accept integer seconds only. Zero is off; every non-zero value must
+        // be in the same bounded band as the CLI and the settings inputs.
+        "responseTimeoutSec" | "streamIdleTimeoutSec" => {
+            value.as_u64().is_some_and(|seconds| seconds == 0 || (5..=3600).contains(&seconds))
+        }
         /* The fold table: an object whose every key is a bounded, separator-free section name and
            whose every value is a plain boolean. A smuggled key could never reach a painter, and a
            value no fold can act on is refused rather than stored. */
@@ -822,6 +843,34 @@ mod shape_guards {
         assert!(reason["error"].as_str().unwrap_or("").contains("stallTimeoutS"), "the refusal names the key");
         assert_eq!(read(&state)["stallTimeoutS"].as_f64(), Some(45.0), "a refused write changed nothing");
         let _ = remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inference_timeout_prefs_have_defaults_off_and_strict_validation() {
+        use super::{
+            timeout_seconds, DEFAULT_RESPONSE_TIMEOUT_SEC, DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
+        };
+        assert_eq!(DEFAULT_RESPONSE_TIMEOUT_SEC, 300);
+        assert_eq!(DEFAULT_STREAM_IDLE_TIMEOUT_SEC, 120);
+        let empty = serde_json::json!({});
+        assert_eq!(timeout_seconds(&empty, "responseTimeoutSec", DEFAULT_RESPONSE_TIMEOUT_SEC), 300);
+        assert_eq!(timeout_seconds(&empty, "streamIdleTimeoutSec", DEFAULT_STREAM_IDLE_TIMEOUT_SEC), 120);
+        let stored = serde_json::json!({ "responseTimeoutSec": 0, "streamIdleTimeoutSec": 600 });
+        assert_eq!(timeout_seconds(&stored, "responseTimeoutSec", 300), 0);
+        assert_eq!(timeout_seconds(&stored, "streamIdleTimeoutSec", 120), 600);
+        for key in ["responseTimeoutSec", "streamIdleTimeoutSec"] {
+            assert!(acceptable(key, &serde_json::json!(0)));
+            assert!(acceptable(key, &serde_json::json!(5)));
+            assert!(acceptable(key, &serde_json::json!(3600)));
+            assert!(!acceptable(key, &serde_json::json!(-1)));
+            assert!(!acceptable(key, &serde_json::json!(1)));
+            assert!(!acceptable(key, &serde_json::json!(3601)));
+            assert!(!acceptable(key, &serde_json::json!(5.5)));
+            assert!(!acceptable(key, &serde_json::json!(f64::NAN)));
+            assert!(!acceptable(key, &serde_json::json!("off")));
+        }
+        let invalid = serde_json::json!({ "responseTimeoutSec": 3601 });
+        assert_eq!(timeout_seconds(&invalid, "responseTimeoutSec", 300), 300);
     }
 
     /// One file holds three panes' choices. A view write has to merge into it: the theme id and the

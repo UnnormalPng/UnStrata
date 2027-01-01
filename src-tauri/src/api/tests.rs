@@ -401,6 +401,34 @@ fn reply_parts(reply: &compat::Reply) -> (serde_json::Value, StatusCode) {
         assert_eq!(forward_body(untouched.clone()), untouched, "a body naming no thinking is byte-for-byte");
     }
 
+    #[test]
+    fn thinking_budget_validation_rejects_bad_numbers_and_keeps_valid_values() {
+        for value in [
+            serde_json::json!(-1),
+            serde_json::json!(-2),
+            serde_json::json!(1.5),
+            serde_json::json!(262_145),
+            serde_json::json!(u64::MAX),
+            serde_json::json!(f64::INFINITY),
+            serde_json::json!(f64::NAN),
+        ] {
+            assert!(crate::api::prompt::strict_thinking_budget(&value).is_err(), "invalid budget {value}");
+        }
+        assert_eq!(crate::api::prompt::strict_thinking_budget(&serde_json::json!(0)).unwrap(), 0);
+        assert_eq!(crate::api::prompt::strict_thinking_budget(&serde_json::json!(4096)).unwrap(), 4096);
+        assert_eq!(crate::api::prompt::strict_thinking_budget(&serde_json::json!(4096.0)).unwrap(), 4096);
+        assert_eq!(
+            crate::api::prompt::strict_thinking_budget(&serde_json::json!(262_144)).unwrap(),
+            262_144
+        );
+        let invalid = forward_body(Bytes::from(
+            r#"{"message":"hi","thinking":"medium","thinkingBudget":-1,"stream":true}"#,
+        ));
+        let parsed: Value = serde_json::from_slice(&invalid).expect("sanitized JSON");
+        assert!(parsed.get("thinkingBudget").is_none());
+        assert!(parsed.get("thinking_budget_tokens").is_none());
+    }
+
     /// Stage 9.7c-D: the run plate's sampling asks ride the chat envelope in camelCase; the fence
     /// rewrites each named figure to the wire key the engine answers, keeps a wire key the client
     /// already named, drops a null figure so the model's own defaults answer, and never lets the
@@ -2086,7 +2114,7 @@ fn reply_parts(reply: &compat::Reply) -> (serde_json::Value, StatusCode) {
         for name in crate::router::smart_route::DESKTOP_TOOLS {
             assert!(!names.contains(&String::from(name)), "default Off turn excludes {name}: {names:?}");
         }
-        assert_eq!(names.len(), 20, "27 catalog entries minus seven desktop/visual tools: {names:?}");
+        assert_eq!(names.len(), 25, "32 catalog entries minus seven desktop/visual tools: {names:?}");
 
         std::fs::write(dir.join("data").join("ui_prefs.json"), r#"{"desktopControlEnabled": true}"#).expect("prefs");
         let body_on = serde_json::json!({
@@ -2095,7 +2123,7 @@ fn reply_parts(reply: &compat::Reply) -> (serde_json::Value, StatusCode) {
         });
         let parsed_on: Value = serde_json::from_str(&String::from_utf8_lossy(&prepare_prompt(Bytes::from(body_on.to_string()), &state))).expect("json");
         let names_on = wire_tool_names(&parsed_on);
-        assert_eq!(names_on.len(), 27, "the default On catalog has 27 entries: {names_on:?}");
+        assert_eq!(names_on.len(), 32, "the default On catalog has 32 entries: {names_on:?}");
         assert!(!names_on.contains(&String::from("read_document")));
         assert!(names_on.contains(&String::from("doc_extract")));
         for name in crate::router::smart_route::DESKTOP_TOOLS {
@@ -2186,7 +2214,13 @@ fn reply_parts(reply: &compat::Reply) -> (serde_json::Value, StatusCode) {
         /* The chokepoint's law itself: the banned doors are named, and the refusal is one 403
            sentence naming the mode and the door. */
         for door in ["/api/tools/execute", "/api/tools/multi_edit", "/api/tools/write_file", "/api/tools/undo_edit", "/api/desktop/action"] {
-            assert!(crate::api::tools::PLAN_BANNED_PATHS.contains(&door), "{door} is a plan-banned door");
+            assert!(
+                matches!(
+                    crate::api::tools::plan_mode_route_policy("POST", door),
+                    crate::api::tools::PlanRoutePolicy::DenyTool(_)
+                ),
+                "{door} is a plan-banned door"
+            );
         }
         let refused = crate::api::tools::plan_mode_refused("/api/tools/write_file");
         assert_eq!(refused.status(), StatusCode::FORBIDDEN, "the refusal is a 403");
@@ -6335,13 +6369,14 @@ fn reply_parts(reply: &compat::Reply) -> (serde_json::Value, StatusCode) {
     async fn a_snippet_runs_in_the_sandbox_folder_and_keeps_its_streams_apart() {
         let dir = std::env::temp_dir().join(format!("unstrata-v2-sandbox-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        let state = crate::AppState::new(dir.clone(), dir.join("data"));
 
-        let good = super::sandbox::run_snippet(&dir, "js", "console.log('hi')").await.expect("node runs the snippet");
+        let good = super::sandbox::run_snippet(&state, &dir, "js", "console.log('hi')").await.expect("node runs the snippet");
         assert_eq!(good["ok"].as_bool(), Some(true), "a clean snippet reports ok: {good}");
         assert!(good["stdout"].as_str().unwrap_or("").contains("hi"), "stdout carries the print: {good}");
         assert_eq!(good["stderr"].as_str(), Some(""), "stdout and stderr stay apart: {good}");
 
-        let bad = super::sandbox::run_snippet(&dir, "js", "console.error('boom'); process.exit(2)").await.expect("node runs the failing snippet");
+        let bad = super::sandbox::run_snippet(&state, &dir, "js", "console.error('boom'); process.exit(2)").await.expect("node runs the failing snippet");
         assert_eq!(bad["ok"].as_bool(), Some(false), "a failing snippet is not reported as ok: {bad}");
         assert_eq!(bad["exitCode"].as_i64(), Some(2), "the exit code is carried: {bad}");
         assert!(bad["stderr"].as_str().unwrap_or("").contains("boom"), "stderr names the failure: {bad}");
@@ -6354,10 +6389,10 @@ fn reply_parts(reply: &compat::Reply) -> (serde_json::Value, StatusCode) {
             assert!(!Path::new(folder).exists(), "the run folder is removed after the run: {folder}");
         }
 
-        let refused = super::sandbox::run_snippet(&dir, "rb", "puts 1").await.expect_err("a language this app does not run is refused");
+        let refused = super::sandbox::run_snippet(&state, &dir, "rb", "puts 1").await.expect_err("a language this app does not run is refused");
         assert!(refused.contains("rb"), "the refusal names the language: {refused}");
 
-        let huge = super::sandbox::run_snippet(&dir, "js", &"x".repeat(super::sandbox::SNIPPET_MAX + 1)).await.expect_err("a screen-filling file is not a snippet");
+        let huge = super::sandbox::run_snippet(&state, &dir, "js", &"x".repeat(super::sandbox::SNIPPET_MAX + 1)).await.expect_err("a screen-filling file is not a snippet");
         assert!(huge.contains("not a snippet"), "the refusal says why: {huge}");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -6370,18 +6405,19 @@ fn reply_parts(reply: &compat::Reply) -> (serde_json::Value, StatusCode) {
     async fn a_long_snippet_is_measured_in_the_characters_it_was_reported_in() {
         let dir = std::env::temp_dir().join(format!("unstrata-v2-snip-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        let state = crate::AppState::new(dir.clone(), dir.join("data"));
 
         // A character above the cap is refused, whatever script it is written in.
         let wide = "\u{3041}".to_string();
         let over = wide.repeat(super::sandbox::SNIPPET_MAX + 1);
-        let refused = super::sandbox::run_snippet(&dir, "js", &over).await.expect_err("one character past the cap is not a snippet");
+        let refused = super::sandbox::run_snippet(&state, &dir, "js", &over).await.expect_err("one character past the cap is not a snippet");
         assert!(refused.contains("not a snippet"), "the refusal says why: {refused}");
 
         // Exactly at the cap it runs, even though the same text weighs three times its own count in bytes.
         let body = wide.repeat(super::sandbox::SNIPPET_MAX - 3);
         let at_the_cap = format!("// {}", body);
         assert_eq!(at_the_cap.chars().count(), super::sandbox::SNIPPET_MAX, "the ask sits exactly on the cap");
-        let run = super::sandbox::run_snippet(&dir, "js", &at_the_cap).await;
+        let run = super::sandbox::run_snippet(&state, &dir, "js", &at_the_cap).await;
         let answer = run.expect("a snippet at the cap is a snippet");
         assert_eq!(answer["ok"].as_bool(), Some(true), "the capped snippet ran: {answer}");
 
@@ -10413,6 +10449,551 @@ async fn w1_2_intentional_stop_and_crash_first_run() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(test)]
+mod batch2b1_pure_tests {
+    use super::*;
+    use crate::api::tools::{plan_mode_body_policy, plan_mode_route_policy, PlanRoutePolicy};
+
+    fn allow(method: &str, path: &str) {
+        assert_eq!(plan_mode_route_policy(method, path), PlanRoutePolicy::Allow, "{method} {path}");
+    }
+
+    fn refused(method: &str, path: &str) {
+        assert_eq!(plan_mode_route_policy(method, path), PlanRoutePolicy::DenyRefused, "{method} {path}");
+    }
+
+    #[test]
+    fn route_policy_matrix_is_default_deny_and_canonical() {
+        for method in ["GET", "HEAD", "OPTIONS"] {
+            allow(method, "/api/health");
+            refused(method, "/api/models/org%2Frepo");
+            allow(method, "/api/models/model..v2.gguf");
+        }
+        for path in [
+            "/api/files",
+            "/api/files/",
+            "/api//files",
+            "/api/./files",
+            "/API/FILES/secret",
+            "/api/files%2Fsecret",
+            "/api/%66iles/secret",
+            "/api/files/../secret",
+            "/api/artifacts",
+            "/api/artifacts//secret",
+            "/api/%61rtifacts/secret",
+        ] {
+            refused("GET", path);
+            refused("POST", path);
+        }
+        refused("GET", "/api/files%ZZ");
+        refused("post", "/api/chat");
+        refused("PUT", "/api/chat");
+        refused("BREW", "/api/chat");
+        refused("POST", "/api/not-a-route");
+        for path in [
+            "/api/chat/",
+            "//api/chat",
+            "/api/chat?x=1",
+            "/api/chat#x",
+            "/api/chat%2F",
+            "/api/chat/foo%2F%2e%2e",
+            "/api/chat%ZZ",
+            "/api/sessions/abc/messages/",
+            "/api/sessions/abc/messages//",
+            "/api/sessions/abc/messages/abc",
+            "/api/sessions/abc/messages/999999999999999999999999",
+        ] {
+            refused("POST", path);
+        }
+        allow("POST", "/api/models/model..v2.gguf/cancel");
+        refused("POST", "/api/models/org%2Frepo/cancel");
+        allow("PATCH", "/api/sessions/%61/title");
+        allow("PATCH", "/api/sessions/abc/meta");
+        allow("PATCH", "/api/sessions/abc/messages/12");
+        allow("DELETE", "/api/sessions/abc/messages/12");
+        allow("DELETE", "/api/sessions/abc");
+        refused("PATCH", "/api/sessions/%2E%2E/title");
+    }
+
+    #[test]
+    fn route_policy_allows_only_audited_groups_and_denies_high_risk_doors() {
+        for path in [
+            "/api/chat",
+            "/api/chat/raw",
+            "/api/chat/stream",
+            "/api/chat/stop",
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages",
+            "/v1/messages/count_tokens",
+            "/api/roles/ask",
+            "/api/tools/job_poll",
+            "/api/tools/job_kill",
+            "/api/research/status",
+            "/api/research/cancel",
+            "/api/chat/context-inspect",
+            "/api/chat/search",
+            "/api/mentions/search",
+            "/api/mentions/read",
+            "/api/search",
+            "/api/engine/moe-plan",
+            "/api/tools/read_slice",
+            "/api/tools/fast_search",
+            "/api/tools/file_outline",
+            "/api/tools/read_skill",
+            "/api/web/search",
+            "/api/desktop/inspect",
+            "/api/desktop/observe",
+            "/api/vision/inspect",
+            "/api/vision/ui-map",
+            "/api/vision/ui-zoom",
+            "/api/vault/manifest",
+            "/api/vault/read",
+            "/api/vault/search",
+            "/api/vault/links",
+            "/api/checkpoints/diff",
+            "/api/native/diff",
+            "/api/local-models/inspect",
+            "/api/local-models/browse",
+            "/api/native/local/preview",
+            "/api/models/remote/check",
+            "/api/models/remote/download/status",
+            "/api/models/remote/search",
+            "/api/tools/compute_verify",
+            "/api/tools/data_probe",
+            "/api/tools/sys_probe",
+            "/api/engine/fetch_models",
+            "/api/engine/model-profile",
+            "/api/engine/start",
+            "/api/engine/stop",
+            "/api/models/unload",
+            "/api/sessions/save",
+            "/api/turn/versions/save",
+        ] {
+            allow("POST", path);
+        }
+        for path in [
+            "/api/roles/run",
+            "/api/checkpoints/restore",
+            "/api/web/open_link",
+            "/api/research/start",
+            "/api/updates/apply",
+            "/api/engine/packs/install",
+            "/api/engine/reset",
+            "/api/attachments/stage",
+            "/api/sessions/import",
+            "/api/workspace",
+            "/api/directive",
+            "/admin/shutdown",
+            "/api/model-providers/example",
+            "/api/workspaces/example",
+            "/api/chat/mode",
+            "/api/app/mode",
+            "/api/models/remote",
+            "/api/web/crawl",
+            "/api/extract",
+            "/api/vault/verify",
+            "/api/vault/delta",
+            "/api/web/read_page",
+        ] {
+            refused("POST", path);
+        }
+        assert_eq!(
+            plan_mode_route_policy("POST", "/api/mcp/servers"),
+            PlanRoutePolicy::DenyTool(String::from("mcp.*"))
+        );
+        assert_eq!(
+            plan_mode_route_policy("POST", "/api/tools/execute"),
+            PlanRoutePolicy::DenyTool(String::from("execute_command"))
+        );
+        assert_eq!(
+            plan_mode_route_policy("POST", "/api/desktop/action"),
+            PlanRoutePolicy::DenyTool(String::from("desktop_action"))
+        );
+        assert_eq!(
+            plan_mode_route_policy("POST", "/api/run/settings/save"),
+            PlanRoutePolicy::InspectBody
+        );
+        assert_eq!(
+            plan_mode_route_policy("POST", "/api/vault/write"),
+            PlanRoutePolicy::InspectBody
+        );
+    }
+
+    #[test]
+    fn group_d_raw_body_inspection_fails_closed_and_detects_type_confusion() {
+        for path in ["/api/run/settings/save", "/api/vault/write"] {
+            assert_eq!(plan_mode_body_policy(path, br#"{"mode":"auto"}"#), PlanRoutePolicy::Allow);
+            assert_eq!(plan_mode_body_policy(path, br#"{"category":"notes","name":"n","body":"human"}"#), PlanRoutePolicy::Allow);
+            assert_eq!(plan_mode_body_policy(path, br#"{"tool":null}"#), PlanRoutePolicy::Allow);
+            assert_eq!(plan_mode_body_policy(path, br#"{"tool":"  "}"#), PlanRoutePolicy::Allow);
+            for body in [b"".as_slice(), b"   ".as_slice(), b"{broken".as_slice(), b"[]".as_slice(), b"null".as_slice()] {
+                assert_eq!(plan_mode_body_policy(path, body), PlanRoutePolicy::DenyRefused, "{path} {body:?}");
+            }
+            for body in [br#"{"Tool":1}"#.as_slice(), br#"{"TurnId":true}"#.as_slice(), br#"{"tool_call_id":0}"#.as_slice()] {
+                let expected = if path == "/api/run/settings/save" {
+                    PlanRoutePolicy::DenyRefused
+                } else {
+                    PlanRoutePolicy::DenyTool(String::from("vault_write"))
+                };
+                assert_eq!(plan_mode_body_policy(path, body), expected, "{path} {body:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn engine_start_eligibility_is_pure_and_path_aware() {
+        let persisted = serde_json::json!({
+            "model_path": "C:\\Models\\a.gguf",
+            "args": ["--max-context", "4096"],
+            "host": "127.0.0.1"
+        });
+        let persisted_model = r"\\?\C:\Models\a.gguf";
+        let requested_model = "C:/Models/a.gguf";
+        assert!(crate::api::plan_mode_start_eligible(b"", &persisted, Some(persisted_model), None).is_ok());
+        assert!(crate::api::plan_mode_start_eligible(b"  \n", &persisted, Some(persisted_model), None).is_ok());
+        assert!(crate::api::plan_mode_start_eligible(b"{}", &persisted, Some(persisted_model), None).is_ok());
+        assert!(crate::api::plan_mode_start_eligible(
+            br#"{"model":"C:/Models/a.gguf","host":"127.0.0.1"}"#,
+            &persisted,
+            Some(persisted_model),
+            Some(requested_model),
+        )
+        .is_ok());
+        for body in [
+            b"{broken".as_slice(),
+            br#"{"model":123}"#.as_slice(),
+            br#"{"host":"other"}"#.as_slice(),
+        ] {
+            assert!(crate::api::plan_mode_start_eligible(
+                body,
+                &persisted,
+                Some(persisted_model),
+                Some(requested_model),
+            )
+            .is_err(), "{body:?}");
+        }
+        assert!(crate::api::plan_mode_start_eligible(
+            br#"{"model":"C:/Models/other.gguf"}"#,
+            &persisted,
+            Some(persisted_model),
+            Some("C:/Models/other.gguf"),
+        )
+        .is_err());
+        assert!(crate::api::plan_mode_start_eligible(
+            br#"{"model":"C:/Models/a.gguf"}"#,
+            &persisted,
+            None,
+            Some(requested_model),
+        )
+        .is_err());
+        assert!(crate::api::plan_mode_start_eligible(
+            br#"{"model":"C:/Models/a.gguf"}"#,
+            &persisted,
+            Some(persisted_model),
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn plan_mode_detection_is_trimmed_case_insensitive_and_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("unstrata-batch2b1-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).expect("temp data");
+        let state = crate::AppState::new(dir.clone(), dir.join("data"));
+        let path = dir.join("data").join("run_settings.json");
+        std::fs::write(&path, r#"{"mode":" PlAn "}"#).expect("plan settings");
+        assert!(crate::api::tools::plan_mode_active(&state));
+        std::fs::write(&path, r#"{"mode":"auto"}"#).expect("auto settings");
+        assert!(!crate::api::tools::plan_mode_active(&state));
+        std::fs::write(&path, "not json").expect("corrupt settings");
+        assert!(crate::api::tools::plan_mode_active(&state));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_decisions_precede_plan_mode_checks_in_both_entry_points() {
+        let source = include_str!("mod.rs");
+        let route = source.split("pub(crate) async fn route").nth(1).expect("route source");
+        let guarded = source.split("pub(crate) async fn guarded").nth(1).expect("guarded source");
+        for entry in [route, guarded] {
+            let auth = entry.find("request_auth_decision").expect("auth decision");
+            let plan = entry.find("plan_mode_active").expect("Plan Mode check");
+            assert!(auth < plan, "authentication must precede Plan Mode consultation");
+        }
+    }
+
+    #[test]
+    fn route_policy_hardening_matrix_is_pure() {
+        for path in [
+            "/api/not-a-route", "/api/tools/execute", "/admin/shutdown",
+            "//api/tools/execute", "/API/tools/execute", "/%61pi/tools/execute",
+            "/%61pi/run/settings", "/%61pi/models/preset/C%3A%5Cmodels%5Ca.gguf",
+            "/./admin/shutdown", "//metrics", "/metrics/", "/METRICS", "/%6detrics",
+            "/api%2Ffiles%2Fsecret", "/api%2Ftools/execute", "/api/files%252Fsecret",
+            "/api/artifacts%252Fsecret", "/api/files%25252Fsecret", "/api/fonts/a%25b.woff2",
+            "/api/models/preset/a%255Cb", "/api/models/preset/a\\b",
+            "/api/models/preset/..%5C..%5Csecret", "/api/models/preset/dir%5C..%5Csecret",
+            "/api/models/preset/%5C%5C%3F%5CC%3A%5Cfoo",
+            "/api/models/preset/%5C%5Cserver%5Cshare", "/api/models/preset/foo%5C",
+            "/api/models/preset/a%5C%2Fb", "/api/models/preset/",
+            "/api/models/org%2Frepo", "/api/sessions/a%2Fb", "/api/health\u{7f}",
+            "/api/run/settings/",
+        ] {
+            refused("GET", path);
+        }
+        for (method, path) in [
+            ("get", "/"), ("post", "/api/chat"), ("TRACE", "/"),
+            ("CONNECT", "/api/health"), ("POST", "/api/sessions/a%5Cb/title"),
+            ("OPTIONS", "/api/tools/execute"), ("OPTIONS", "/api/roles/run"),
+            ("OPTIONS", "/api/files/secret"), ("OPTIONS", "/api/not-a-route"),
+        ] {
+            refused(method, path);
+        }
+        for (method, path) in [
+            ("GET", "/metrics"), ("HEAD", "/metrics"), ("GET", "/v1/models"),
+            ("GET", "/api/run/settings"), ("HEAD", "/api/run/settings"),
+            ("GET", "/api/models/model..v2.gguf"), ("GET", "/api/sessions/abc"),
+            ("GET", "/api/fonts/Inter%20Bold.woff2"),
+            ("GET", "/api/models/preset/C%3A%5Cmodels%5Ca.gguf"),
+            ("GET", "/api/models/preset/C%3A%5Cmodels%5Cmodel..v2.gguf"),
+            ("HEAD", "/api/models/preset/C%3A%5Cmodels%5Ca.gguf"),
+            ("OPTIONS", "/api/models/preset/C%3A%5Cmodels%5Ca.gguf"),
+            ("GET", "/api/models/thinking/org%2Fmodel.gguf"), ("HEAD", "/api/chat"),
+            ("OPTIONS", "/api/chat"), ("OPTIONS", "/api/run/settings/save"),
+            ("OPTIONS", "/api/sessions/abc/title"), ("OPTIONS", "/api/mcp/servers"),
+            ("GET", "/"), ("GET", "/ui/index.html"), ("GET", "/assets/app.js"),
+        ] {
+            allow(method, path);
+        }
+        assert_eq!(
+            plan_mode_route_policy("POST", "/api/mcp/servers"),
+            PlanRoutePolicy::DenyTool(String::from("mcp.*"))
+        );
+    }
+
+    #[test]
+    fn auth_then_plan_gate_preserves_payload_and_probe_order() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let probe = AtomicBool::new(false);
+        let decision = crate::api::auth_then_plan_gate(
+            Err::<(), u16>(403),
+            PlanRoutePolicy::DenyRefused,
+            || {
+                probe.store(true, Ordering::Relaxed);
+                true
+            },
+        );
+        assert!(matches!(decision, crate::api::GateDecision::AuthRefuse(403)));
+        assert!(!probe.load(Ordering::Relaxed));
+        let decision = crate::api::auth_then_plan_gate(
+            Err::<(), u16>(401),
+            PlanRoutePolicy::InspectBody,
+            || {
+                probe.store(true, Ordering::Relaxed);
+                true
+            },
+        );
+        assert!(matches!(decision, crate::api::GateDecision::AuthRefuse(401)));
+        assert!(!probe.load(Ordering::Relaxed));
+        let decision = crate::api::auth_then_plan_gate(
+            Ok::<(), u16>(()),
+            PlanRoutePolicy::DenyRefused,
+            || {
+                probe.store(true, Ordering::Relaxed);
+                true
+            },
+        );
+        assert!(matches!(decision, crate::api::GateDecision::PlanRefuse));
+        assert!(probe.load(Ordering::Relaxed));
+        probe.store(false, Ordering::Relaxed);
+        let decision = crate::api::auth_then_plan_gate(
+            Ok::<(), u16>(()),
+            PlanRoutePolicy::Allow,
+            || {
+                probe.store(true, Ordering::Relaxed);
+                true
+            },
+        );
+        assert!(matches!(decision, crate::api::GateDecision::Proceed));
+        assert!(!probe.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn plan_start_launch_decision_keeps_explicit_weights_and_skips_apply() {
+        let (weights, skip) = crate::api::plan_mode_start_launch_decision(
+            Some(r"C:\Models\a.gguf"),
+            Some(r"C:\Confined\a.gguf"),
+            Some("C:/Models/a.gguf"),
+        );
+        assert_eq!(weights, Some(String::from(r"C:\Confined\a.gguf")));
+        assert!(skip);
+        let (weights, skip) = crate::api::plan_mode_start_launch_decision(
+            Some(r"C:\Models\a.gguf"),
+            Some(r"C:\Confined\a.gguf"),
+            None,
+        );
+        assert_eq!(weights, None);
+        assert!(skip);
+    }
+
+    #[test]
+    fn engine_config_text_accepts_one_bom_and_rejects_two() {
+        let single = "\u{feff}{\"engineMode\":\"mock\"}";
+        assert_eq!(
+            crate::api::parse_engine_config_text(single).and_then(|v| v["engineMode"].as_str().map(String::from)),
+            Some(String::from("mock"))
+        );
+        let double = "\u{feff}\u{feff}{\"engineMode\":\"mock\"}";
+        assert!(crate::api::parse_engine_config_text(double).is_none());
+    }
+
+    #[test]
+    fn plan_mode_directive_is_in_memory_and_preserves_existing_file() {
+        let dir = std::env::temp_dir().join(format!("unstrata-batch2b1b-directive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).expect("data folder");
+        let state = crate::AppState::new(dir.clone(), dir.join("data"));
+        std::fs::write(dir.join("data").join("run_settings.json"), br#"{"mode":"plan"}"#)
+            .expect("plan settings");
+        let directive = crate::api::prompt::system_directive(&state);
+        assert_eq!(directive, crate::api::prompt::DEFAULT_SYSTEM_DIRECTIVE);
+        let path = dir.join("data").join(crate::api::prompt::SYSTEM_DIRECTIVE_FILE);
+        assert!(!path.exists(), "Plan Mode must not create SYSTEM_DIRECTIVE.md");
+        assert_eq!(std::fs::read_dir(dir.join("data")).expect("data entries").count(), 1);
+        std::fs::write(&path, "# mine\nKeep answers plain.\n").expect("existing directive");
+        assert_eq!(crate::api::prompt::system_directive(&state), "# mine\nKeep answers plain.\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sandbox_refuses_before_creating_or_spawning_anything() {
+        let dir = std::env::temp_dir().join(format!("unstrata-batch2b1-sandbox-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).expect("temp data");
+        std::fs::write(dir.join("data").join("run_settings.json"), r#"{"mode":"plan"}"#).expect("plan settings");
+        let state = crate::AppState::new(dir.clone(), dir.join("data"));
+        let (value, status) = super::sandbox::door(&state, Bytes::from("{}")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(value["error"].as_str(), Some("plan mode"));
+        let error = super::sandbox::run_snippet(&state, &dir, "js", "console.log('must not run')")
+            .await
+            .expect_err("Plan Mode refuses the snippet");
+        assert!(error.contains("plan mode"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod batch2b1c_tests {
+    use serde_json::Value;
+    use std::path::Path;
+
+    fn missing_model() -> Value {
+        serde_json::json!({ "ok": false, "supported": false, "kind": "none", "levels": [], "note": "no weights file answers that model" })
+    }
+
+    fn write_gguf_header(path: &Path) {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        let key = b"tokenizer.chat_template";
+        bytes.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(key);
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        let template = b"<think>reason, then answer</think>";
+        bytes.extend_from_slice(&(template.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(template);
+        std::fs::write(path, bytes).expect("GGUF fixture");
+    }
+
+    #[test]
+    fn model_thinking_confines_direct_and_scanned_reads() {
+        let base = std::env::temp_dir().join(format!("unstrata-batch2b1c-thinking-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let exe = base.join("temp_exe");
+        let data = base.join("temp_data");
+        let models = data.join("models");
+        let outside = base.join("temp_outside");
+        std::fs::create_dir_all(&exe).expect("temp exe");
+        std::fs::create_dir_all(&models).expect("temp data models");
+        std::fs::create_dir_all(&outside).expect("temp outside");
+        let valid = models.join("valid.gguf");
+        write_gguf_header(&valid);
+        std::fs::write(models.join("secret.txt"), b"not weights").expect("non-GGUF fixture");
+        let outside_file = outside.join("outside.gguf");
+        write_gguf_header(&outside_file);
+        let outside_cargo = outside.join("Cargo.toml");
+        write_gguf_header(&outside_cargo);
+        assert!(outside_cargo.is_file(), "the explicit temp_outside fixture must exist");
+        let answer = |model: &str| crate::engine::model_thinking(&exe, &data, model);
+        for model in [
+            outside_file.to_str().expect("outside path"),
+            outside_cargo.to_str().expect("outside Cargo.toml path"),
+            r"..\outside.gguf",
+            r"\\nonexistent-host.invalid\share\x.gguf",
+            r"\\.\pipe\unstrata_test_nonexistent",
+            r"C:outside.gguf",
+            models.join("secret.txt").to_str().expect("secret path"),
+        ] {
+            assert_eq!(answer(model), missing_model(), "refused model: {model}");
+        }
+        for model in [valid.to_str().expect("valid path"), "valid.gguf", "valid", "nested/../valid.gguf"] {
+            if model.contains("..") {
+                assert_eq!(answer(model), missing_model(), "traversal remains refused");
+            } else {
+                let found = answer(model);
+                assert_eq!(found["ok"].as_bool(), Some(true), "confined GGUF was not parsed: {model}: {found}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn thinking_path_decoder_is_strict_and_single_pass() {
+        use crate::api::tools::percent_decode_strict;
+        assert_eq!(percent_decode_strict("org%2Fmodel.gguf"), Some(String::from("org/model.gguf")));
+        assert_eq!(percent_decode_strict("org%5Cmodel.gguf"), Some(String::from(r"org\model.gguf")));
+        assert_eq!(percent_decode_strict("%252F"), Some(String::from("%2F")));
+        assert_eq!(percent_decode_strict("a+b"), Some(String::from("a+b")));
+        for raw in ["%", "%0", "%GG", "%A9", "%FF"] {
+            assert_eq!(percent_decode_strict(raw), None, "malformed or invalid UTF-8: {raw}");
+        }
+    }
+
+    #[test]
+    fn engine_start_null_empty_and_invalid_bodies_are_fail_closed() {
+        let persisted = serde_json::json!({ "model_path": r"C:\Models\a.gguf", "args": [], "host": "127.0.0.1" });
+        let persisted_model = r"\\?\C:\Models\a.gguf";
+        let requested_model = "C:/Models/a.gguf";
+        let persisted_confined = r"\\?\C:\Confined\a.gguf";
+        let allowed: &[&[u8]] = &[b"", b"   ", b"{}", br#"{"model":null}"#];
+        for body in allowed {
+            assert!(crate::api::plan_mode_start_eligible(body, &persisted, Some(persisted_model), None).is_ok(), "allowed body: {body:?}");
+            let (weights, skip) = crate::api::plan_mode_start_launch_decision(Some(persisted_model), Some(persisted_confined), None);
+            assert_eq!(weights, None);
+            assert!(skip);
+            assert!(crate::api::plan_mode_start_eligible(body, &Value::Null, Some(persisted_model), None).is_err(), "corrupt config must refuse: {body:?}");
+        }
+        let refused: &[&[u8]] = &[
+            b"{broken", b"[]", b"null", br#"{"model":null,"ctx_size":65536}"#, br#"{"model":null,"args":["--foo"]}"#,
+            br#"{"model":123}"#, br#"{"model":true}"#,
+            br#"{"model":[]}"#, br#"{"model":{}}"#, br#"{"model":""}"#, br#"{"model":"   "}"#,
+        ];
+        for body in refused {
+            assert!(crate::api::plan_mode_start_eligible(body, &persisted, Some(persisted_model), Some(requested_model)).is_err(), "refused body: {body:?}");
+        }
+        let explicit = br#"{"model":"C:/Models/a.gguf"}"#;
+        assert!(crate::api::plan_mode_start_eligible(explicit, &persisted, Some(persisted_model), Some(requested_model)).is_ok());
+        let (weights, skip) = crate::api::plan_mode_start_launch_decision(Some(persisted_model), Some(persisted_confined), Some(requested_model));
+        assert_eq!(weights, Some(String::from(persisted_confined)));
+        assert!(skip);
+    }
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn w1_2_unowned_loopback_listener_is_not_running() {
@@ -10446,4 +11027,822 @@ async fn w1_2_unowned_loopback_listener_is_not_running() {
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+mod batch2b1d_tests {
+    use serde_json::Value;
+    use std::path::{Path, PathBuf};
+
+    fn missing_model() -> Value {
+        serde_json::json!({ "ok": false, "supported": false, "kind": "none", "levels": [], "note": "no weights file answers that model" })
+    }
+
+    fn write_gguf_header(path: &Path) {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        let key = b"tokenizer.chat_template";
+        bytes.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(key);
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        let template = b"<think>reason, then answer</think>";
+        bytes.extend_from_slice(&(template.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(template);
+        std::fs::write(path, bytes).expect("GGUF fixture");
+    }
+
+    fn write_gguf_with_parameter_count(path: &Path, parameter_count: u64) {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        let key = b"general.parameter_count";
+        bytes.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(key);
+        bytes.extend_from_slice(&10u32.to_le_bytes());
+        bytes.extend_from_slice(&parameter_count.to_le_bytes());
+        std::fs::write(path, bytes).expect("GGUF parameter-count fixture");
+    }
+
+    fn register_roots(data: &Path, roots: &[PathBuf]) {
+        let paths: Vec<String> = roots.iter().map(|root| root.to_string_lossy().to_string()).collect();
+        std::fs::write(data.join("model_paths.json"), serde_json::json!({ "paths": paths }).to_string()).expect("model roots fixture");
+    }
+
+    struct TempTree {
+        base: PathBuf,
+        directory_links: Vec<PathBuf>,
+        file_links: Vec<PathBuf>,
+    }
+
+    impl TempTree {
+        fn new(label: &str) -> Self {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let base = std::env::temp_dir().join(format!(
+                "unstrata-batch2b1d-{label}-{}-{unique}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&base).expect("fresh temp root");
+            Self { base, directory_links: Vec::new(), file_links: Vec::new() }
+        }
+
+        fn path(&self, relative: &str) -> PathBuf {
+            self.base.join(relative)
+        }
+
+        fn junction(&mut self, link: &Path, target: &Path) {
+            self.directory_links.push(link.to_path_buf());
+            #[cfg(target_os = "windows")]
+            {
+                let output = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J", link.to_str().expect("junction link"), target.to_str().expect("junction target")])
+                    .output()
+                    .expect("junction helper");
+                assert!(output.status.success(), "temporary junction: {}", String::from_utf8_lossy(&output.stderr));
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                std::os::unix::fs::symlink(target, link).expect("temporary symlink");
+            }
+        }
+
+        fn file_symlink(&mut self, link: &Path, target: &Path) -> std::io::Result<()> {
+            self.file_links.push(link.to_path_buf());
+            #[cfg(target_os = "windows")]
+            {
+                std::os::windows::fs::symlink_file(target, link)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                std::os::unix::fs::symlink(target, link)
+            }
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            for link in self.directory_links.iter().rev() {
+                #[cfg(target_os = "windows")]
+                let _ = std::fs::remove_dir(link);
+                #[cfg(not(target_os = "windows"))]
+                let _ = std::fs::remove_file(link);
+            }
+            for link in self.file_links.iter().rev() {
+                let _ = std::fs::remove_file(link);
+            }
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[test]
+    fn batch2b1d_inner_junction_is_not_scanned() {
+        let mut temp = TempTree::new("inner");
+        let exe = temp.path("temp_exe");
+        let data = temp.path("temp_data");
+        let models = data.join("models");
+        let outside = temp.path("temp_outside");
+        std::fs::create_dir_all(&exe).expect("exe");
+        std::fs::create_dir_all(&models).expect("models");
+        std::fs::create_dir_all(&outside).expect("outside");
+        write_gguf_header(&models.join("safe.gguf"));
+        write_gguf_header(&outside.join("secret.gguf"));
+        register_roots(&data, &[models.clone()]);
+        let linked = models.join("linked");
+        temp.junction(&linked, &outside);
+        let answer = |model: &str| crate::engine::model_thinking(&exe, &data, model);
+        assert_eq!(answer(linked.join("secret.gguf").to_str().expect("linked path")), missing_model());
+        let found = crate::compat::scan_models(&exe, &data);
+        assert!(found.iter().any(|m| m.name == "safe"), "the ordinary confined model remains visible");
+        assert!(!found.iter().any(|m| m.name == "secret" || m.path.contains("secret")), "the junction target is never cataloged");
+    }
+
+    #[test]
+    fn batch2b1d_valid_shards_pass_and_escaping_group_fails_closed() {
+        let mut temp = TempTree::new("shards");
+        let exe = temp.path("temp_exe");
+        let data = temp.path("temp_data");
+        let models = data.join("models");
+        let outside = temp.path("temp_outside");
+        std::fs::create_dir_all(&exe).expect("exe");
+        std::fs::create_dir_all(&models).expect("models");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let pack1 = models.join("pack-00001-of-00002.gguf");
+        let pack2 = models.join("pack-00002-of-00002.gguf");
+        write_gguf_header(&pack1);
+        write_gguf_header(&pack2);
+        write_gguf_header(&outside.join("secret.gguf"));
+        register_roots(&data, &[models.clone()]);
+        let declared = crate::compat::models_roots(&exe, &data);
+        let roots = crate::engine::confined_model_roots(&exe, &data, &declared);
+        let answer = |model: &str| crate::engine::model_thinking(&exe, &data, model);
+        let scan = crate::engine::gguf::scan_model_with_validator(&pack1, |candidate| {
+            crate::engine::confined_model_candidate(&roots, &data, candidate)
+        });
+        assert_eq!(scan.as_ref().map(|scan| scan.shards_found), Some(2), "both valid shards are included");
+        assert_eq!(answer(pack1.to_str().expect("pack one"))["ok"].as_bool(), Some(true));
+        assert_eq!(answer(pack2.to_str().expect("pack two"))["ok"].as_bool(), Some(true));
+        #[cfg(target_os = "windows")]
+        {
+            let verbatim = format!("\\\\?\\{}", pack1.to_string_lossy());
+            let scan = crate::engine::gguf::scan_model_with_validator(Path::new(&verbatim), |candidate| {
+                crate::engine::confined_model_candidate(&roots, &data, candidate)
+            });
+            assert_eq!(scan.as_ref().map(|scan| scan.shards_found), Some(2), "verbatim disk paths retain both shards");
+        }
+        let crafted = models.join("crafted-00001-of-99999.gguf");
+        write_gguf_header(&crafted);
+        assert!(crate::engine::gguf::scan_model_with_validator(&crafted, |candidate| {
+            crate::engine::confined_model_candidate(&roots, &data, candidate)
+        }).is_none(), "an absurd declared total fails before enumeration");
+
+        std::fs::remove_file(&pack2).expect("remove valid second shard");
+        write_gguf_header(&outside.join("pack-00002-of-00002.gguf"));
+        temp.junction(&pack2, &outside);
+        assert!(crate::engine::gguf::scan_model_with_validator(&pack1, |candidate| {
+            crate::engine::confined_model_candidate(&roots, &data, candidate)
+        }).is_none(), "one escaping shard rejects the whole group");
+        assert_eq!(answer(pack1.to_str().expect("pack one")), missing_model());
+        let found = crate::compat::scan_models(&exe, &data);
+        assert!(!found.iter().any(|m| m.path.contains("pack-") || m.path.contains("secret")), "neither the pack nor the canary is listed");
+    }
+
+    #[test]
+    fn batch2b1d_reverse_shard_rejects_escaping_first_part() {
+        let mut temp = TempTree::new("reverse");
+        let exe = temp.path("temp_exe");
+        let data = temp.path("temp_data");
+        let models = data.join("models");
+        let outside = temp.path("temp_outside");
+        std::fs::create_dir_all(&exe).expect("exe");
+        std::fs::create_dir_all(&models).expect("models");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let rev2 = models.join("rev-00002-of-00002.gguf");
+        let rev1 = models.join("rev-00001-of-00002.gguf");
+        write_gguf_header(&rev2);
+        write_gguf_header(&outside.join("secret.gguf"));
+        register_roots(&data, &[models.clone()]);
+        temp.junction(&rev1, &outside);
+        let declared = crate::compat::models_roots(&exe, &data);
+        let roots = crate::engine::confined_model_roots(&exe, &data, &declared);
+        assert!(crate::engine::gguf::scan_model_with_validator(&rev2, |candidate| {
+            crate::engine::confined_model_candidate(&roots, &data, candidate)
+        }).is_none(), "querying part two still validates part one");
+        assert_eq!(crate::engine::model_thinking(&exe, &data, rev2.to_str().expect("reverse path")), missing_model());
+        let found = crate::compat::scan_models(&exe, &data);
+        assert!(!found.iter().any(|m| m.path.contains("rev-") || m.path.contains("secret")));
+    }
+
+    #[test]
+    fn batch2b1d_file_symlink_shard_fails_closed_when_supported() {
+        let mut temp = TempTree::new("filelink");
+        let exe = temp.path("temp_exe");
+        let data = temp.path("temp_data");
+        let models = data.join("models");
+        let outside = temp.path("temp_outside");
+        std::fs::create_dir_all(&exe).expect("exe");
+        std::fs::create_dir_all(&models).expect("models");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let pack1 = models.join("linkpack-00001-of-00002.gguf");
+        let pack2 = models.join("linkpack-00002-of-00002.gguf");
+        write_gguf_header(&pack1);
+        let target = outside.join("linkpack-00002-of-00002.gguf");
+        write_gguf_header(&target);
+        write_gguf_header(&outside.join("secret.gguf"));
+        register_roots(&data, &[models.clone()]);
+        if let Err(err) = temp.file_symlink(&pack2, &target) {
+            if err.raw_os_error() == Some(1314) {
+                eprintln!("symlink_file skipped: Windows privilege 1314");
+                return;
+            }
+            panic!("file symlink failed: {err}");
+        }
+        let declared = crate::compat::models_roots(&exe, &data);
+        let roots = crate::engine::confined_model_roots(&exe, &data, &declared);
+        assert!(crate::engine::gguf::scan_model_with_validator(&pack1, |candidate| {
+            crate::engine::confined_model_candidate(&roots, &data, candidate)
+        }).is_none());
+        assert_eq!(crate::engine::model_thinking(&exe, &data, pack1.to_str().expect("link pack")), missing_model());
+        let found = crate::compat::scan_models(&exe, &data);
+        assert!(!found.iter().any(|m| m.path.contains("linkpack") || m.path.contains("secret")));
+    }
+
+    #[test]
+    fn batch2b1d_config_relative_paths_and_component_boundaries() {
+        let temp = TempTree::new("relative");
+        let root = temp.path("temp_root");
+        let exe = root.join("Release");
+        let data = root.join("data");
+        let release_models = exe.join("models");
+        let data_models = data.join("models");
+        let evil = exe.join("models_evil");
+        std::fs::create_dir_all(&release_models).expect("release models");
+        std::fs::create_dir_all(&data_models).expect("data models");
+        std::fs::create_dir_all(&evil).expect("sibling models");
+        write_gguf_header(&release_models.join("rel.gguf"));
+        write_gguf_header(&data_models.join("dat.gguf"));
+        write_gguf_header(&evil.join("evil.gguf"));
+        register_roots(&data, &[release_models.clone(), data_models.clone()]);
+        let answer = |model: &str| crate::engine::model_thinking(&exe, &data, model);
+        for good in [
+            "models/rel.gguf",
+            r"Release\models\rel.gguf",
+            "release/models/rel.gguf",
+            "./models/rel.gguf",
+            "models/dat.gguf",
+            "data/models/dat.gguf",
+        ] {
+            let found = answer(good);
+            assert_eq!(found["ok"].as_bool(), Some(true), "config-relative path failed: {good}: {found}");
+        }
+        let absolute = release_models.join("rel.gguf").to_string_lossy().to_string();
+        assert_eq!(answer(&absolute)["ok"].as_bool(), Some(true), "absolute confined path");
+        for bad in [
+            r"models\..\outside.gguf",
+            "./../outside.gguf",
+            "models//rel.gguf",
+            r"\Windows\win.ini",
+            "/etc/passwd",
+            ".",
+            "./",
+            ".\\",
+            "././models/rel.gguf",
+            r"Release\models_evil\evil.gguf",
+        ] {
+            assert_eq!(answer(bad), missing_model(), "unsafe relative path: {bad}");
+        }
+        let absolute_evil = evil.join("evil.gguf").to_string_lossy().to_string();
+        assert_eq!(answer(&absolute_evil), missing_model(), "component boundary rejects models_evil");
+    }
+
+    #[test]
+    fn batch2b1d_root_junction_parity_and_inner_escape() {
+        let mut temp = TempTree::new("rootjunction");
+        let root = temp.path("temp_root");
+        let exe = root.join("Release");
+        let data = root.join("data");
+        let release_models = exe.join("models");
+        let data_models = data.join("models");
+        let external = root.join("temp_external_models_store");
+        let outside = root.join("temp_outside");
+        std::fs::create_dir_all(&exe).expect("release");
+        std::fs::create_dir_all(&data_models).expect("data models");
+        std::fs::create_dir_all(&external).expect("external store");
+        std::fs::create_dir_all(&outside).expect("outside");
+        write_gguf_header(&external.join("junc.gguf"));
+        write_gguf_header(&external.join("juncpack-00001-of-00002.gguf"));
+        write_gguf_header(&external.join("juncpack-00002-of-00002.gguf"));
+        write_gguf_header(&outside.join("secret.gguf"));
+        temp.junction(&release_models, &external);
+        let inner = external.join("inner");
+        temp.junction(&inner, &outside);
+        register_roots(&data, &[release_models.clone(), data_models.clone()]);
+        let answer = |model: &str| crate::engine::model_thinking(&exe, &data, model);
+        for good in ["models/junc.gguf", r"Release\models\junc.gguf", "release/models/junc.gguf"] {
+            assert_eq!(answer(good)["ok"].as_bool(), Some(true), "root-junction relative path: {good}");
+        }
+        let absolute = release_models.join("junc.gguf").to_string_lossy().to_string();
+        assert_eq!(answer(&absolute)["ok"].as_bool(), Some(true), "absolute path through declared root junction");
+        let pack1 = release_models.join("juncpack-00001-of-00002.gguf");
+        let pack2 = release_models.join("juncpack-00002-of-00002.gguf");
+        assert_eq!(answer(pack1.to_str().expect("root pack one"))["ok"].as_bool(), Some(true));
+        assert_eq!(answer(pack2.to_str().expect("root pack two"))["ok"].as_bool(), Some(true));
+        let declared = crate::compat::models_roots(&exe, &data);
+        let roots = crate::engine::confined_model_roots(&exe, &data, &declared);
+        let scan = crate::engine::gguf::scan_model_with_validator(&pack1, |candidate| {
+            crate::engine::confined_model_candidate(&roots, &data, candidate)
+        });
+        assert_eq!(scan.as_ref().map(|scan| scan.shards_found), Some(2), "root junction preserves both shards");
+        let escaping = release_models.join("inner").join("secret.gguf");
+        assert_eq!(answer(escaping.to_str().expect("inner escape")), missing_model());
+        let found = crate::compat::scan_models(&exe, &data);
+        assert!(!found.iter().any(|m| m.path.contains("secret") || m.path.contains("inner")), "inner escape is not cataloged");
+    }
+
+    #[test]
+    fn batch2b1d_raw_lexical_rejection_precedes_fallback() {
+        let temp = TempTree::new("lexical");
+        let exe = temp.path("temp_exe");
+        let data = temp.path("temp_data");
+        let models = data.join("models");
+        std::fs::create_dir_all(&exe).expect("exe");
+        std::fs::create_dir_all(&models).expect("models");
+        write_gguf_header(&models.join("rel.gguf"));
+        register_roots(&data, &[models.clone()]);
+        let answer = |model: &str| crate::engine::model_thinking(&exe, &data, model);
+        for clean in ["rel.gguf", "rel"] {
+            assert_eq!(answer(clean)["ok"].as_bool(), Some(true), "clean positive control: {clean}");
+        }
+        for bad in [
+            "rel.gguf\n", " rel.gguf", "rel.gguf ", "rel.gguf\t", "rel.gguf.",
+            "rel\n", " rel", "rel ", "", ".", "./", ".\\", "C:rel.gguf", "rel:foo",
+        ] {
+            assert_eq!(answer(bad), missing_model(), "raw lexical rejection: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn batch2b1d_directive_create_new_is_cold_install_safe() {
+        let temp = TempTree::new("directive");
+        let exe = temp.path("temp_exe");
+        let data = temp.path("temp_data");
+        std::fs::create_dir_all(&exe).expect("exe");
+        std::fs::create_dir_all(&data).expect("data");
+        let state = crate::AppState::new(exe, data.clone());
+        let path = data.join(crate::api::prompt::SYSTEM_DIRECTIVE_FILE);
+        std::fs::write(data.join("run_settings.json"), br#"{"mode":"build"}"#).expect("build settings");
+        assert_eq!(crate::api::prompt::system_directive(&state), crate::api::prompt::DEFAULT_SYSTEM_DIRECTIVE);
+        assert_eq!(std::fs::read_to_string(&path).expect("cold install"), crate::api::prompt::DEFAULT_SYSTEM_DIRECTIVE);
+        let custom = "# custom directive\n";
+        std::fs::write(&path, custom).expect("custom directive");
+        assert_eq!(crate::api::prompt::system_directive(&state), custom, "fast path preserves custom content");
+        std::fs::write(&path, "").expect("empty directive");
+        assert_eq!(crate::api::prompt::system_directive(&state), "", "an existing empty file is still the fast path");
+        std::fs::write(&path, custom).expect("pre-existing helper target");
+        assert_eq!(crate::api::prompt::seed_system_directive(&path, "default"), custom, "AlreadyExists never overwrites");
+        assert_eq!(std::fs::read_to_string(&path).expect("custom preserved"), custom);
+        std::fs::remove_file(&path).expect("remove directive for plan check");
+        std::fs::write(data.join("run_settings.json"), br#"{"mode":"plan"}"#).expect("plan settings");
+        assert_eq!(crate::api::prompt::system_directive(&state), crate::api::prompt::DEFAULT_SYSTEM_DIRECTIVE);
+        assert!(!path.exists(), "Plan Mode creates no directive");
+    }
+
+    #[test]
+    fn batch2b1d_null_model_sibling_parity() {
+        let persisted = serde_json::json!({
+            "model_path": r"C:\Models\a.gguf",
+            "ctx_size": 4096,
+            "args": [],
+            "host": "127.0.0.1"
+        });
+        let persisted_model = r"\\?\C:\Models\a.gguf";
+        for body in [
+            br#"{"model":null}"#.as_slice(),
+            br#"{"model":null,"ctx_size":4096}"#.as_slice(),
+            br#"{"model":null,"args":[]}"#.as_slice(),
+        ] {
+            assert!(crate::api::plan_mode_start_eligible(body, &persisted, Some(persisted_model), None).is_ok(), "matching null sibling: {body:?}");
+            assert!(crate::api::plan_mode_start_eligible(body, &Value::Null, Some(persisted_model), None).is_err(), "corrupt config refuses: {body:?}");
+        }
+        for body in [
+            br#"{"model":null,"ctx_size":8192}"#.as_slice(),
+            br#"{"model":null,"unknown":1}"#.as_slice(),
+            br#"{"model":null,"args":["--foo"]}"#.as_slice(),
+            br#"{"model":null,"host":"other"}"#.as_slice(),
+        ] {
+            assert!(crate::api::plan_mode_start_eligible(body, &persisted, Some(persisted_model), None).is_err(), "mismatching/unknown null sibling: {body:?}");
+        }
+        assert_eq!(crate::api::tools::plan_mode_refused("/api/engine/start").status(), hyper::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn batch2b1d_invalid_shard_indices_and_totals_are_rejected() {
+        let temp = TempTree::new("invalidshards");
+        let exe = temp.path("temp_exe");
+        let data = temp.path("temp_data");
+        let models = data.join("models");
+        std::fs::create_dir_all(&exe).expect("exe");
+        std::fs::create_dir_all(&models).expect("models");
+        write_gguf_header(&models.join("badindex-00001-of-00002.gguf"));
+        write_gguf_header(&models.join("badindex-00002-of-00002.gguf"));
+        let invalid_index = models.join("badindex-00003-of-00002.gguf");
+        let zero_index = models.join("badindex-00000-of-00002.gguf");
+        let invalid_total = models.join("badindex-00001-of-100000.gguf");
+        write_gguf_header(&invalid_index);
+        write_gguf_header(&zero_index);
+        write_gguf_header(&invalid_total);
+        register_roots(&data, &[models.clone()]);
+        let declared = crate::compat::models_roots(&exe, &data);
+        let roots = crate::engine::confined_model_roots(&exe, &data, &declared);
+        for path in [&invalid_index, &zero_index, &invalid_total] {
+            assert!(crate::engine::gguf::scan_model_with_validator(path, |candidate| {
+                crate::engine::confined_model_candidate(&roots, &data, candidate)
+            }).is_none(), "invalid shard name must fail closed: {}", path.display());
+            assert_eq!(crate::engine::model_thinking(&exe, &data, path.to_str().expect("invalid shard")), missing_model());
+        }
+        let found = crate::compat::scan_models(&exe, &data);
+        assert!(!found.iter().any(|m| m.path.contains("badindex-00003") || m.path.contains("badindex-00000") || m.path.contains("100000")));
+        let plain_of = models.join("model-of-2024.gguf");
+        let uppercase_of = models.join("model-00001-OF-00002.gguf");
+        write_gguf_header(&plain_of);
+        write_gguf_header(&uppercase_of);
+        for path in [&plain_of, &uppercase_of] {
+            assert!(crate::engine::gguf::scan_model_with_validator(path, |candidate| {
+                crate::engine::confined_model_candidate(&roots, &data, candidate)
+            }).is_some(), "plain -of- names must remain single-file models: {}", path.display());
+            assert_eq!(crate::engine::model_thinking(&exe, &data, path.to_str().expect("plain of name"))["ok"].as_bool(), Some(true));
+        }
+    }
+
+    #[test]
+    fn batch2b1d_canonical_inner_junction_is_rejected() {
+        let mut temp = TempTree::new("canonicalinner");
+        let root = temp.path("temp_root");
+        let exe = root.join("Release");
+        let data = root.join("data");
+        let release_models = exe.join("models");
+        let data_models = data.join("models");
+        let external = root.join("external_models");
+        let safe = external.join("safe");
+        std::fs::create_dir_all(&exe).expect("release");
+        std::fs::create_dir_all(&data_models).expect("data models");
+        std::fs::create_dir_all(&safe).expect("safe store");
+        write_gguf_header(&safe.join("canary.gguf"));
+        temp.junction(&release_models, &external);
+        let inner = external.join("inner");
+        temp.junction(&inner, &safe);
+        register_roots(&data, &[release_models.clone(), data_models.clone()]);
+        let declared = crate::compat::models_roots(&exe, &data);
+        let roots = crate::engine::confined_model_roots(&exe, &data, &declared);
+        let canonical_candidate = inner.join("canary.gguf");
+        assert!(crate::engine::confined_model_candidate(&roots, &data, &canonical_candidate).is_none(), "canonical spelling must not bypass inner-link rejection");
+        assert_eq!(crate::engine::model_thinking(&exe, &data, canonical_candidate.to_str().expect("canonical candidate")), missing_model());
+    }
+
+    #[test]
+    fn batch2b1d_directive_concurrent_calls_are_consistent() {
+        let temp = TempTree::new("directiveRace");
+        let exe = temp.path("temp_exe");
+        let data = temp.path("temp_data");
+        std::fs::create_dir_all(&exe).expect("exe");
+        std::fs::create_dir_all(&data).expect("data");
+        std::fs::write(data.join("run_settings.json"), br#"{"mode":"build"}"#).expect("build settings");
+        let state = std::sync::Arc::new(crate::AppState::new(exe, data.clone()));
+        let path = data.join(crate::api::prompt::SYSTEM_DIRECTIVE_FILE);
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let state = state.clone();
+            handles.push(std::thread::spawn(move || crate::api::prompt::system_directive(&state)));
+        }
+        for handle in handles {
+            let text = handle.join().unwrap_or_else(|_| panic!("directive thread panicked"));
+            assert_eq!(text, crate::api::prompt::DEFAULT_SYSTEM_DIRECTIVE);
+        }
+        assert_eq!(std::fs::read_to_string(&path).expect("directive after concurrent calls"), crate::api::prompt::DEFAULT_SYSTEM_DIRECTIVE);
+    }
+
+    #[test]
+    fn batch2b1d_resolve_weights_anchors_and_rejects_traversal() {
+        let temp = TempTree::new("resolveWeights");
+        let root = temp.path("temp_root");
+        let exe = root.join("Release");
+        let data = root.join("data");
+        let models = exe.join("models");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&models).expect("models");
+        std::fs::create_dir_all(&data).expect("data");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let inside = models.join("rel.gguf");
+        let outside_file = outside.join("outside.gguf");
+        write_gguf_header(&inside);
+        write_gguf_header(&outside_file);
+        register_roots(&data, &[models.clone()]);
+        let resolved = crate::compat::resolve_weights(&exe, &data, "models/rel.gguf").expect("anchored relative model");
+        let resolved_path = Path::new(&resolved);
+        assert_eq!(resolved_path.file_name(), inside.file_name());
+        assert!(resolved_path.starts_with(&exe), "relative input must stay anchored to exe_dir");
+        for bad in [r"Release\..\outside.gguf", r"..\outside.gguf"] {
+            assert_eq!(crate::compat::resolve_weights(&exe, &data, bad), None, "traversal must be refused: {bad}");
+            assert_eq!(crate::engine::model_profile_view(&exe, &data, bad)["ok"].as_bool(), Some(false));
+        }
+        let absolute = outside_file.to_string_lossy().to_string();
+        assert_eq!(crate::compat::resolve_weights(&exe, &data, &absolute).as_deref(), Some(absolute.as_str()), "the documented absolute picker exception remains");
+    }
+
+    #[test]
+    fn batch2b1d_vision_filter_is_windows_case_insensitive() {
+        let temp = TempTree::new("visionCase");
+        let exe = temp.path("temp_exe");
+        let data = temp.path("temp_data");
+        let models = data.join("models");
+        let lower = models.join("vision");
+        let upper = models.join("Vision");
+        std::fs::create_dir_all(&exe).expect("exe");
+        std::fs::create_dir_all(&lower).expect("lower vision");
+        std::fs::create_dir_all(&upper).expect("upper vision");
+        write_gguf_header(&models.join("safe.gguf"));
+        write_gguf_header(&lower.join("lower.gguf"));
+        write_gguf_header(&upper.join("upper.gguf"));
+        register_roots(&data, &[models.clone()]);
+        let found = crate::compat::scan_models(&exe, &data);
+        assert!(found.iter().any(|m| m.name == "safe"));
+        assert!(!found.iter().any(|m| m.name == "lower" || m.name == "upper"), "both vision casings must be excluded");
+    }
+
+    #[test]
+    fn batch2b1d_plan_mode_does_not_normalize_non_model_strings() {
+        let persisted = serde_json::json!({ "model_path": r"C:\Models\a.gguf", "engineMode": "mock" });
+        let persisted_model = r"\\?\C:\Models\a.gguf";
+        assert!(crate::api::plan_mode_start_eligible(br#"{"model":null,"engineMode":"mock"}"#, &persisted, Some(persisted_model), None).is_ok());
+        assert!(crate::api::plan_mode_start_eligible(br#"{"model":null,"engineMode":"MOCK"}"#, &persisted, Some(persisted_model), None).is_err(), "non-model strings must remain exact");
+        assert!(crate::api::plan_mode_start_eligible(br#"{"model":null,"model_path":"C:/Models/a.gguf"}"#, &persisted, Some(persisted_model), None).is_ok(), "model path normalization remains intentional");
+    }
+
+    #[test]
+    fn batch2b1d_model_profile_fallback_is_filename_only_and_probe_free() {
+        let temp = TempTree::new("profileFallback");
+        let exe = temp.path("temp_exe");
+        let data = temp.path("temp_data");
+        let models = exe.join("models");
+        let outside = temp.path("outside");
+        std::fs::create_dir_all(&exe).expect("exe");
+        std::fs::create_dir_all(&data).expect("data");
+        std::fs::create_dir_all(&models).expect("models");
+        std::fs::create_dir_all(&outside).expect("outside");
+        register_roots(&data, &[models.clone()]);
+
+        let clean = crate::engine::model_profile_view(&exe, &data, "no-such-model-xyz.gguf");
+        assert_eq!(clean["ok"].as_bool(), Some(true));
+        assert_eq!(clean["arch"].as_str(), Some(""));
+        assert!(clean["targetChannel"].is_string());
+        assert!(clean["packProfile"].is_object());
+        assert_eq!(clean["profileSampling"], serde_json::json!({}));
+
+        let missing = outside.join("no-such-model-xyz.gguf");
+        let mmproj = outside.join("mmproj-BF16.gguf");
+        let generation = outside.join("no-such-model-xyz.generation_config.json");
+        std::fs::write(&mmproj, b"canary mmproj").expect("canary mmproj");
+        std::fs::write(&generation, br#"{"temperature":0.123,"top_p":0.456,"top_k":789,"min_p":0.012}"#)
+            .expect("canary generation config");
+        let view = crate::engine::model_profile_view(&exe, &data, missing.to_str().expect("missing path"));
+        assert_eq!(view["ok"].as_bool(), Some(true));
+        assert_eq!(view["arch"].as_str(), Some(""));
+        assert_eq!(view["packProfile"]["modelVision"].as_bool(), Some(false));
+        assert_eq!(view["profileSampling"], serde_json::json!({}));
+        assert!(view["profileSampling"].get("temperature").is_none());
+
+        let cwd_relative = crate::engine::model_profile_view(&exe, &data, r"src-tauri\Cargo.toml");
+        assert_eq!(cwd_relative["ok"].as_bool(), Some(true));
+        assert_eq!(cwd_relative["arch"].as_str(), Some(""));
+        assert_eq!(cwd_relative["packProfile"]["modelVision"].as_bool(), Some(false));
+        assert_eq!(cwd_relative["profileSampling"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn batch2b1d_model_profile_rejects_unsafe_raw_inputs() {
+        let temp = TempTree::new("profileUnsafe");
+        let exe = temp.path("temp_exe");
+        let data = temp.path("temp_data");
+        let models = exe.join("models");
+        std::fs::create_dir_all(&exe).expect("exe");
+        std::fs::create_dir_all(&data).expect("data");
+        std::fs::create_dir_all(&models).expect("models");
+        write_gguf_header(&models.join("local.gguf"));
+        register_roots(&data, &[models.clone()]);
+        for bad in [
+            "", "   ", "\r", "\n", "\0", "bad\nname.gguf",
+            "../src-tauri/Cargo.toml", "Release/../src-tauri/Cargo.toml", "missing.gguf:ads",
+        ] {
+            assert_eq!(
+                crate::engine::model_profile_view(&exe, &data, bad)["ok"].as_bool(),
+                Some(false),
+                "unsafe input: {bad:?}"
+            );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            for bad in [
+                r"..\src-tauri\Cargo.toml",
+                r"Release\..\src-tauri\Cargo.toml",
+                r"\\server\share\model.gguf",
+                r"\\?\UNC\server\share\model.gguf",
+                r"\\.\pipe\model",
+                r"C:foo",
+            ] {
+                assert_eq!(
+                    crate::engine::model_profile_view(&exe, &data, bad)["ok"].as_bool(),
+                    Some(false),
+                    "unsafe Windows input: {bad:?}"
+                );
+            }
+            let local = models.join("local.gguf");
+            let verbatim = format!("\\\\?\\{}", local.to_string_lossy());
+            assert_eq!(
+                crate::engine::model_profile_view(&exe, &data, &verbatim)["ok"].as_bool(),
+                Some(true),
+                "local verbatim disk paths remain allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn batch2a1_frame0_size_class_validates_and_preserves_declaration() {
+        let temp = TempTree::new("frame0Size");
+        let exe = temp.path("temp_exe");
+        let data = temp.path("temp_data");
+        let models = exe.join("models");
+        let outside = temp.path("outside");
+        std::fs::create_dir_all(&exe).expect("exe");
+        std::fs::create_dir_all(&data).expect("data");
+        std::fs::create_dir_all(&models).expect("models");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let small = models.join("tiny-0.5b.gguf");
+        let large = models.join("misleading-1b.gguf");
+        write_gguf_with_parameter_count(&small, 500_000_000);
+        write_gguf_with_parameter_count(&large, 7_000_000_000);
+        register_roots(&data, &[models.clone()]);
+        let state = crate::AppState::new(exe, data);
+        assert_eq!(crate::api::prompt::frame0_size_class(&state, small.to_str()), "small");
+        assert_eq!(crate::api::prompt::frame0_size_class(&state, large.to_str()), "large");
+        for bad in ["", "   ", "bad\nname.gguf", "../outside.gguf", "missing.gguf:ads"] {
+            assert_eq!(crate::api::prompt::frame0_size_class(&state, Some(bad)), "large");
+        }
+        let missing = outside.join("tiny-0.5b.gguf");
+        let generation = outside.join("tiny-0.5b.generation_config.json");
+        std::fs::write(&generation, br#"{"temperature":0.123}"#).expect("canary generation config");
+        assert_eq!(
+            crate::api::prompt::frame0_size_class(&state, missing.to_str()),
+            "small",
+            "unresolved clean input uses the in-memory filename fallback"
+        );
+    }
+
+    #[test]
+    fn batch2a1_prepare_prompt_skips_unresolved_profile_and_sampling() {
+        let temp = TempTree::new("prepareFallback");
+        let exe = temp.path("temp_exe");
+        let data = temp.path("temp_data");
+        let models = exe.join("models");
+        let outside = temp.path("outside");
+        std::fs::create_dir_all(&exe).expect("exe");
+        std::fs::create_dir_all(&data).expect("data");
+        std::fs::create_dir_all(&models).expect("models");
+        std::fs::create_dir_all(&outside).expect("outside");
+        register_roots(&data, &[models.clone()]);
+        let missing = outside.join("no-such-model-xyz.gguf");
+        let mmproj = outside.join("mmproj-BF16.gguf");
+        let generation = outside.join("no-such-model-xyz.generation_config.json");
+        std::fs::write(&mmproj, b"canary mmproj").expect("canary mmproj");
+        std::fs::write(&generation, br#"{"temperature":0.123,"top_p":0.456}"#)
+            .expect("canary generation config");
+        std::fs::write(
+            data.join("model_settings.json"),
+            br#"{"models":{"no-such-model-xyz.gguf":{"temperature":0.123,"reasoning":"high"},"resolved.gguf":{"reasoning":"low"}}}"#,
+        )
+        .expect("model settings fixture");
+        let state = crate::AppState::new(exe.clone(), data.clone());
+        let body = serde_json::json!({ "model": missing.to_string_lossy(), "messages": [] });
+        let output = crate::api::prompt::prepare_prompt(
+            hyper::body::Bytes::from(serde_json::to_vec(&body).expect("request JSON")),
+            &state,
+        );
+        let value: Value = serde_json::from_slice(&output).expect("prepared JSON");
+        assert!(value.get("sampling").is_none(), "unresolved override must not read sampling config");
+        assert!(value.get("reasoning_effort").is_none(), "unresolved override must not match another model's settings");
+
+        let resolved = models.join("resolved.gguf");
+        write_gguf_header(&resolved);
+        let resolved_generation = models.join("resolved.generation_config.json");
+        std::fs::write(&resolved_generation, br#"{"temperature":0.654,"top_p":0.777}"#)
+            .expect("resolved generation config");
+        let resolved_path = crate::engine::resolve_launch_model_path(&exe, &data, resolved.to_str().expect("resolved path"));
+        assert!(resolved_path.is_some(), "resolved model path must validate");
+        let body = serde_json::json!({ "model": resolved.to_string_lossy(), "messages": [] });
+        let output = crate::api::prompt::prepare_prompt(
+            hyper::body::Bytes::from(serde_json::to_vec(&body).expect("request JSON")),
+            &state,
+        );
+        let value: Value = serde_json::from_slice(&output).expect("prepared JSON");
+        assert_eq!(value["sampling"]["temperature"].as_f64(), Some(0.654), "prepared: {value}");
+        assert_eq!(value["reasoning_effort"].as_str(), Some("low"));
+    }
+
+    #[test]
+    fn batch2a1_loadable_model_and_vision_reject_unsafe_paths() {
+        let mut temp = TempTree::new("loadableVision");
+        let exe = temp.path("temp_exe");
+        let data = temp.path("temp_data");
+        let models = exe.join("models");
+        let outside = temp.path("outside");
+        let escaping = temp.path("escaping");
+        std::fs::create_dir_all(&exe).expect("exe");
+        std::fs::create_dir_all(&data).expect("data");
+        std::fs::create_dir_all(&models).expect("models");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::fs::create_dir_all(&escaping).expect("escaping");
+        let pack1 = models.join("pack-00001-of-00002.gguf");
+        let pack2 = models.join("pack-00002-of-00002.gguf");
+        write_gguf_header(&pack1);
+        write_gguf_header(&pack2);
+        let external = outside.join("external.gguf");
+        write_gguf_header(&external);
+        let config = data.join("engine_config.json");
+        std::fs::write(
+            &config,
+            serde_json::json!({ "model_path": external.to_string_lossy(), "autoLoad": true, "args": [] }).to_string(),
+        )
+        .expect("external model config");
+        let state = crate::AppState::new(exe.clone(), data.clone());
+        assert!(crate::api::prompt::loadable_model(&state).is_some(), "valid external picker path remains allowed");
+
+        std::fs::write(
+            &config,
+            serde_json::json!({ "model_path": "..\\outside.gguf", "args": [] }).to_string(),
+        )
+        .expect("traversal config");
+        assert!(crate::api::prompt::loadable_model(&state).is_none());
+        assert!(crate::engine::resolve_launch_model_path(&exe, &data, r"\\server\share\model.gguf").is_none());
+        assert!(crate::engine::resolve_launch_model_path(&exe, &data, "missing.gguf:ads").is_none());
+
+        std::fs::write(
+            &config,
+            serde_json::json!({ "model_path": pack1.to_string_lossy(), "autoLoad": true, "args": [] }).to_string(),
+        )
+        .expect("pack config");
+        std::fs::remove_file(&pack2).expect("remove regular second shard");
+        let escaping_shard = escaping.join("pack-00002-of-00002.gguf");
+        write_gguf_header(&escaping_shard);
+        temp.junction(&pack2, &escaping);
+        assert!(crate::api::prompt::loadable_model(&state).is_none(), "escaping sibling shard must not be paged in");
+
+        let mut vision_temp = TempTree::new("visionEscape");
+        let vision_exe = vision_temp.path("temp_exe");
+        let vision_models = vision_exe.join("models");
+        let vision_outside = vision_temp.path("outside");
+        std::fs::create_dir_all(&vision_exe).expect("vision exe");
+        std::fs::create_dir_all(&vision_models).expect("vision models");
+        std::fs::create_dir_all(&vision_outside).expect("vision outside");
+        let weights = vision_models.join("weights.gguf");
+        write_gguf_header(&weights);
+        let mmproj = vision_models.join("mmproj-BF16.gguf");
+        vision_temp.junction(&mmproj, &vision_outside);
+        assert!(crate::engine::vision_file(weights.to_str().expect("weights path")).is_none());
+    }
+
+    #[test]
+    fn batch2a1_moe_plan_confines_external_shards() {
+        let mut temp = TempTree::new("moeExternal");
+        let exe = temp.path("temp_exe");
+        let data = temp.path("temp_data");
+        let outside = temp.path("outside");
+        let escaping = temp.path("escaping");
+        std::fs::create_dir_all(&exe).expect("exe");
+        std::fs::create_dir_all(&data).expect("data");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::fs::create_dir_all(&escaping).expect("escaping");
+        let pack1 = outside.join("pack-00001-of-00002.gguf");
+        let pack2 = outside.join("pack-00002-of-00002.gguf");
+        write_gguf_header(&pack1);
+        write_gguf_header(&pack2);
+        let state = crate::AppState::new(exe, data);
+        let ask = serde_json::json!({});
+        let (value, status) = crate::api::moe_plan_answer(&state, pack1.to_string_lossy().to_string(), &ask);
+        assert_eq!(status, hyper::StatusCode::OK);
+        assert_eq!(value["status"].as_str(), Some("ok"));
+        assert_eq!(value["offline"].as_bool(), Some(true));
+
+        let escaping_shard = escaping.join("pack-00002-of-00002.gguf");
+        write_gguf_header(&escaping_shard);
+        std::fs::remove_file(&pack2).expect("remove regular second shard");
+        temp.junction(&pack2, &escaping);
+        let (value, status) = crate::api::moe_plan_answer(&state, pack1.to_string_lossy().to_string(), &ask);
+        assert_eq!(status, hyper::StatusCode::BAD_REQUEST);
+        assert_eq!(value["status"].as_str(), Some("error"));
+    }
 }

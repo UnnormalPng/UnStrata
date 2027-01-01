@@ -20,6 +20,12 @@
 
 export function createStallWatch(options) {
   const seconds = Math.max(0, Number(options.seconds) || 0);
+  const coldSeconds = options.coldSeconds === undefined
+    ? seconds
+    : Math.max(0, Number(options.coldSeconds) || 0);
+  const gapSeconds = options.gapSeconds === undefined
+    ? seconds
+    : Math.max(0, Number(options.gapSeconds) || 0);
   const setTimer = options.setTimer; // (fn, ms) -> id
   const clearTimer = options.clearTimer; // (id) -> void
   const onFire = options.onFire; // (phase: 'cold' | 'stall') -> void
@@ -48,12 +54,12 @@ export function createStallWatch(options) {
       api.clear();
       contentStarted = false;
       framesSeen = 0;
-      if (seconds <= 0) return;
+      if (coldSeconds <= 0) return;
       coldTimer = setTimer(() => {
         coldTimer = 0;
         // Nothing at all arrived: the engine never even opened the turn. Cut it.
         if (framesSeen === 0 && !contentStarted) onFire('cold');
-      }, seconds * 1000);
+      }, coldSeconds * 1000);
     },
     /* One parsed frame. `content` is true only for the frames that move the ANSWER (a content or
        reasoning delta); heartbeats and meta frames are arrivals (phase 1 stands down) but do not
@@ -63,16 +69,20 @@ export function createStallWatch(options) {
       if (content === true && !contentStarted) {
         contentStarted = true;
         clearCold(); // the turn is alive: the cold window no longer guards it
-        gapTimer = setTimer(() => {
-          gapTimer = 0;
-          onFire('stall');
-        }, seconds * 1000);
+        if (gapSeconds > 0) {
+          gapTimer = setTimer(() => {
+            gapTimer = 0;
+            onFire('stall');
+          }, gapSeconds * 1000);
+        }
       } else if (contentStarted) {
         clearGap(); // every frame re-arms the gap: the watch measures silence, not the whole turn
-        gapTimer = setTimer(() => {
-          gapTimer = 0;
-          onFire('stall');
-        }, seconds * 1000);
+        if (gapSeconds > 0) {
+          gapTimer = setTimer(() => {
+            gapTimer = 0;
+            onFire('stall');
+          }, gapSeconds * 1000);
+        }
       }
     },
     /* The turn ended (or a new Send is pending): nothing left to guard. */

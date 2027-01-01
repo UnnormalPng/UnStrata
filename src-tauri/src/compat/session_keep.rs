@@ -20,9 +20,14 @@
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::io::Write;
+use std::fs::OpenOptions;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How many times a finished temp file is renamed over its target before the write gives up.
 const RENAME_RETRIES: usize = 4;
+const TEMP_CREATE_ATTEMPTS: usize = 32;
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The backoff between those attempts in milliseconds; it grows one step per try (15, 30, 45), which
 /// stays far below a request's own budget while clearing every lock Windows actually holds.
@@ -36,6 +41,112 @@ pub fn rename_retry_worthy(kind: std::io::ErrorKind) -> bool {
         std::io::ErrorKind::PermissionDenied => true,
         std::io::ErrorKind::AlreadyExists => true,
         _ => false,
+    }
+}
+
+fn temp_dir_for(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+fn validate_parent(dir: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|err| format!("{}: the target parent could not be inspected: {err}", dir.display()))?;
+    if !meta.is_dir() || super::path_is_reparse(dir, &meta) {
+        return Err(format!("{}: the target parent is not a regular directory", dir.display()));
+    }
+    Ok(())
+}
+
+fn validate_target(path: &Path) -> Result<(), String> {
+    validate_parent(temp_dir_for(path))?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if super::path_is_reparse(path, &meta) => {
+            Err(format!("{}: the target is a reparse point", path.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("{}: the target could not be inspected: {err}", path.display())),
+    }
+}
+
+fn validate_temp(path: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|err| format!("{}: the temp file could not be inspected: {err}", path.display()))?;
+    if !meta.is_file() || super::path_is_reparse(path, &meta) {
+        return Err(format!("{}: the temp path is not a regular file", path.display()));
+    }
+    Ok(())
+}
+
+pub(crate) fn create_unique_temp_file(dir: &Path, name: &str) -> Result<(PathBuf, std::fs::File), String> {
+    validate_parent(dir)?;
+    for _ in 0..TEMP_CREATE_ATTEMPTS {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let tmp = dir.join(format!("{name}.tmp.{}.{}.{}", std::process::id(), stamp, seq));
+        match std::fs::symlink_metadata(&tmp) {
+            Ok(meta) if super::path_is_reparse(&tmp, &meta) => {
+                return Err(format!("{}: the temp path is a reparse point", tmp.display()));
+            }
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("{}: the temp path could not be inspected: {err}", tmp.display())),
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        match options.open(&tmp) {
+            Ok(file) => {
+                if let Err(err) = validate_temp(&tmp) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                return Ok((tmp, file));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("{}: the temp file could not be created: {err}", tmp.display())),
+        }
+    }
+    Err(format!("{}: too many temp name collisions", dir.display()))
+}
+
+pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    let dir = temp_dir_for(path).to_path_buf();
+    match std::fs::symlink_metadata(&dir) {
+        Ok(_) => validate_parent(&dir)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("{}: the target parent could not be inspected: {err}", dir.display())),
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|err| format!("{}: the folder could not be created: {err}", path.display()))?;
+    validate_target(path)?;
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| String::from("file"));
+    let (tmp, mut file) = create_unique_temp_file(&dir, &name)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    let write_result = file.write_all(content).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: the temp file could not be written or flushed: {err}", path.display()));
+    }
+    if let Err(err) = validate_target(path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = validate_temp(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let (outcome, attempts) = rename_over(&tmp, path);
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(reason) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!("{}: the finished temp file could not be renamed over the target after {attempts} attempt(s): {reason}", path.display()))
+        }
     }
 }
 
@@ -91,12 +202,21 @@ pub fn rename_over(tmp: &Path, target: &Path) -> (Result<(), String>, usize) {
 /// fatal: the write that follows is still atomic against a crash, and the primary file was never
 /// touched by this pass. Answers whether a copy actually landed.
 pub fn rotate_backup(target: &Path) -> bool {
-    if !target.is_file() {
+    if validate_target(target).is_err() {
         return false;
     }
-    let Ok(text) = std::fs::read_to_string(&target) else { return false };
+    let Ok(meta) = std::fs::symlink_metadata(target) else { return false };
+    if !meta.is_file() || super::path_is_reparse(target, &meta) {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(target) else { return false };
     let backup = backup_path_for(target);
-    std::fs::write(&backup, &text).is_ok()
+    if let Ok(meta) = std::fs::symlink_metadata(&backup) {
+        if super::path_is_reparse(&backup, &meta) {
+            return false;
+        }
+    }
+    write_atomic(&backup, text.as_bytes()).is_ok()
 }
 
 /// The durable writer every session write goes through. Same shape as the plain atomic writer - a
@@ -104,41 +224,9 @@ pub fn rotate_backup(target: &Path) -> bool {
 /// hardenings above: the previous bytes are parked in the backup name first, and the rename carries
 /// the lock-retry policy. A failed write removes its temp file and leaves the target alone.
 pub fn durable_write(path: &Path, content: &str) -> Result<(), String> {
-    let dir: PathBuf = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
-    // The folder is created before anything is written; a failure here would otherwise be swallowed.
-    if let Err(err) = std::fs::create_dir_all(&dir) {
-        return Err(format!("{err}: the folder could not be created"));
-    }
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| String::from("file"));
     rotate_backup(path);
-    static KEEP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = KEEP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!("{name}.tmp.{}.{seq}", std::process::id()));
-    let mut handle = match std::fs::File::create(&tmp) {
-        Ok(opened) => opened,
-        Err(err) => return Err(format!("{name}: the temp file could not be created: {err}")),
-    };
-    if let Err(err) = handle.write_all(content.as_bytes()) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("{name}: the temp file could not be written: {err}"));
-    }
-    // sync_all is the durable point: a rename alone would let a power loss drop the bytes.
-    if let Err(err) = handle.sync_all() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("{name}: the temp file could not be flushed to the disk: {err}"));
-    }
-    drop(handle);
-    let (outcome, attempts) = rename_over(&tmp, path);
-    match outcome {
-        Ok(()) => Ok(()),
-        Err(reason) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(format!("{name}: the finished temp file could not be renamed over the target after {attempts} attempt(s): {reason}"))
-        }
-    }
+    write_atomic(path, content.as_bytes()).map_err(|err| format!("{name}: {err}"))
 }
 
 /// The rows a backup copy carries. A reader calls this after reading the primary and decides which

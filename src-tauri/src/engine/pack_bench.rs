@@ -347,6 +347,166 @@ impl Default for BenchRunRequest {
     }
 }
 
+const MAX_BENCH_SERIES_TURNS: u32 = 64;
+const MAX_BENCH_PROMPT_TOKENS: u32 = 65_536;
+const MAX_BENCH_CTX_SIZE: u32 = super::MAX_CONTEXT_CEILING as u32;
+const MAX_BENCH_THREADS: u32 = 256;
+const MAX_BENCH_BATCH_SIZE: u32 = 4_096;
+const MAX_BENCH_CTX_CHECKPOINTS: u32 = 32;
+const MAX_BENCH_CHECKPOINT_MIN_STEP: u32 = MAX_BENCH_CTX_SIZE;
+const MAX_BENCH_MOE_CACHE_MIB: u64 = 65_536;
+const MAX_BENCH_DURATION_MS: u64 = 3_600_000;
+const MAX_BENCH_TEXT_BYTES: usize = 256;
+const MAX_BENCH_MODEL_ARCH_BYTES: usize = 128;
+const BENCH_LOAD_MODES: &[&str] = &["none", "mmap", "mlock", "dio"];
+const BENCH_SPEC_MODES: &[&str] = &["off", "none", "mtp", "ngram-mod", "mtp+ngram-mod"];
+const BENCH_KV_TYPES: &[&str] = &[
+    "f32", "f16", "bf16", "f8_e4m3", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1",
+    "fp16", "int8", "k8v4",
+];
+
+fn check_bench_upper(name: &str, value: u64, ceiling: u64) -> Result<(), String> {
+    if value > ceiling {
+        return Err(format!("{name} must be <= {ceiling}; got {value}"));
+    }
+    Ok(())
+}
+
+fn validate_bench_text(name: &str, value: &str) -> Result<(), String> {
+    let unsafe_char = value.chars().any(|ch| {
+        ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+    });
+    if value.len() > MAX_BENCH_TEXT_BYTES || unsafe_char {
+        return Err(format!("{name} is too long or contains unsafe characters"));
+    }
+    Ok(())
+}
+
+fn sanitize_bench_model_arch(value: &str) -> Result<String, String> {
+    let arch = value.trim();
+    if arch.is_empty() {
+        return Ok(String::new());
+    }
+    if arch.len() > MAX_BENCH_MODEL_ARCH_BYTES
+        || !arch.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+        })
+    {
+        return Err(String::from("model_arch must be a bounded ASCII architecture name"));
+    }
+    Ok(arch.to_string())
+}
+
+fn validate_bench_mode(name: &str, value: &str, allowed: &[&str]) -> Result<String, String> {
+    let mode = value.trim().to_ascii_lowercase();
+    if mode.is_empty() || allowed.contains(&mode.as_str()) {
+        Ok(mode)
+    } else {
+        Err(format!("{name} {mode} is not in the benchmark whitelist"))
+    }
+}
+
+fn validate_bench_key(key: &BenchKey) -> Result<(), String> {
+    check_bench_upper("key.ctx_size", u64::from(key.ctx_size), u64::from(MAX_BENCH_CTX_SIZE))?;
+    check_bench_upper("key.batch_size", u64::from(key.batch_size), u64::from(MAX_BENCH_BATCH_SIZE))?;
+    check_bench_upper("key.ubatch_size", u64::from(key.ubatch_size), u64::from(MAX_BENCH_BATCH_SIZE))?;
+    check_bench_upper("key.parallel", u64::from(key.parallel), u64::from(MAX_BENCH_THREADS))?;
+    check_bench_upper("key.threads", u64::from(key.threads), u64::from(MAX_BENCH_THREADS))?;
+    check_bench_upper("key.threads_batch", u64::from(key.threads_batch), u64::from(MAX_BENCH_THREADS))?;
+    check_bench_upper("key.ctx_checkpoints", u64::from(key.ctx_checkpoints), u64::from(MAX_BENCH_CTX_CHECKPOINTS))?;
+    check_bench_upper("key.checkpoint_min_step", u64::from(key.checkpoint_min_step), u64::from(MAX_BENCH_CHECKPOINT_MIN_STEP))?;
+    for (name, value) in [
+        ("key.binary_sha256", key.binary_sha256.as_str()),
+        ("key.model_fingerprint", key.model_fingerprint.as_str()),
+        ("key.gpu_id.adapter_name", key.gpu_id.adapter_name.as_str()),
+        ("key.mmproj_fingerprint", key.mmproj_fingerprint.as_str()),
+        ("key.chat_template_sha256", key.chat_template_sha256.as_str()),
+    ] {
+        validate_bench_text(name, value)?;
+    }
+    validate_bench_mode("key.load_mode", &key.load_mode, BENCH_LOAD_MODES)?;
+    validate_bench_mode("key.spec_mode", &key.spec_mode, BENCH_SPEC_MODES)?;
+    validate_bench_mode("key.cache_type_k", &key.cache_type_k, BENCH_KV_TYPES)?;
+    validate_bench_mode("key.cache_type_v", &key.cache_type_v, BENCH_KV_TYPES)?;
+    Ok(())
+}
+
+fn validate_bench_run_request(request: &BenchRunRequest) -> Result<(), String> {
+    check_bench_upper("series_turns", u64::from(request.series_turns), u64::from(MAX_BENCH_SERIES_TURNS))?;
+    check_bench_upper("prompt_tokens", u64::from(request.prompt_tokens), u64::from(MAX_BENCH_PROMPT_TOKENS))?;
+    check_bench_upper("moe_cache_mib", request.moe_cache_mib, MAX_BENCH_MOE_CACHE_MIB)?;
+    check_bench_upper("estimated_restore_ms", request.estimated_restore_ms, MAX_BENCH_DURATION_MS)?;
+    check_bench_upper("min_net_savings_ms", request.min_net_savings_ms, MAX_BENCH_DURATION_MS)?;
+    if let Some(value) = request.ctx_size {
+        check_bench_upper("ctx_size", u64::from(value), u64::from(MAX_BENCH_CTX_SIZE))?;
+    }
+    if let Some(value) = request.threads {
+        check_bench_upper("threads", u64::from(value), u64::from(MAX_BENCH_THREADS))?;
+    }
+    if let Some(value) = request.ctx_checkpoints {
+        check_bench_upper("ctx_checkpoints", u64::from(value), u64::from(MAX_BENCH_CTX_CHECKPOINTS))?;
+    }
+    if let Some(key) = &request.key {
+        validate_bench_key(key)?;
+    }
+    if let Some(mode) = &request.load_mode {
+        validate_bench_mode("load_mode", mode, BENCH_LOAD_MODES)?;
+    }
+    Ok(())
+}
+
+fn validate_bench_spec_for_run(spec: &BenchSpec) -> Result<(), String> {
+    validate_bench_key(&spec.key)?;
+    check_bench_upper("series_turns", u64::from(spec.series_turns), u64::from(MAX_BENCH_SERIES_TURNS))?;
+    check_bench_upper("prompt_tokens", u64::from(spec.prompt_tokens), u64::from(MAX_BENCH_PROMPT_TOKENS))?;
+    check_bench_upper("moe_cache_mib", spec.moe_cache_mib, MAX_BENCH_MOE_CACHE_MIB)?;
+    validate_bench_text("model_arch", &spec.model_arch)?;
+    // HTTP requests cap both duration fields above. Synthetic BenchSpec durations
+    // only feed an f64 advisory comparison and retain the existing u64::MAX fixture.
+    Ok(())
+}
+
+fn sanitize_http_evidence(
+    request: &BenchRunRequest,
+    cached_capabilities: Option<CapabilitySet>,
+    scanned_arch: &str,
+) -> Result<(CapabilitySet, String), String> {
+    let capabilities = cached_capabilities.ok_or_else(|| {
+        String::from("benchmark capabilities are not cached; run the pack probe first; no benchmark process was started")
+    })?;
+    let model_arch = if scanned_arch.is_empty() {
+        sanitize_bench_model_arch(&request.model_arch)?
+    } else {
+        sanitize_bench_model_arch(scanned_arch)?
+    };
+    // request.capabilities is deliberately ignored at the HTTP boundary.
+    Ok((capabilities, model_arch))
+}
+
+fn scan_bench_model_with_validator<F>(
+    model: &Path,
+    mut validate: F,
+) -> Result<Option<super::ModelScan>, String>
+where
+    F: FnMut(&Path) -> Option<PathBuf>,
+{
+    let scan = super::gguf::scan_model_with_validator(model, &mut validate);
+    if scan.is_none() && super::gguf::shard_group_with_validator(model, validate).is_none() {
+        return Err(String::from("the benchmark model shard group failed confinement validation"));
+    }
+    Ok(scan)
+}
+
+fn scan_bench_model_confined(model: &Path, data_dir: &Path) -> Result<Option<super::ModelScan>, String> {
+    let scan_roots = match model.parent() {
+        Some(parent) => vec![parent.to_path_buf()],
+        None => return Err(String::from("the benchmark model has no parent directory")),
+    };
+    scan_bench_model_with_validator(model, |candidate| {
+        super::confined_model_candidate(&scan_roots, data_dir, candidate)
+    })
+}
+
 fn hash_bytes(bytes: &[u8]) -> String {
     let mut stream = super::moe_plan::Sha256Stream::new();
     stream.update(bytes);
@@ -363,6 +523,20 @@ pub fn current_gpu_identity() -> GpuIdentity {
 
 impl BenchRunRequest {
     pub fn into_spec(self, data_dir: &Path, exe_dir: Option<&Path>) -> Result<BenchSpec, String> {
+        self.into_spec_impl(data_dir, exe_dir, false)
+    }
+
+    fn into_spec_http(self, data_dir: &Path, exe_dir: Option<&Path>) -> Result<BenchSpec, String> {
+        self.into_spec_impl(data_dir, exe_dir, true)
+    }
+
+    fn into_spec_impl(
+        self,
+        data_dir: &Path,
+        exe_dir: Option<&Path>,
+        http_boundary: bool,
+    ) -> Result<BenchSpec, String> {
+        validate_bench_run_request(&self)?;
         if self.binary.trim().is_empty() || self.model.trim().is_empty() {
             return Err(String::from("benchmark request needs binary and model paths"));
         }
@@ -372,12 +546,31 @@ impl BenchRunRequest {
         packs::validate_bench_model(exe_dir, data_dir, &model)?;
         let binary = binary.canonicalize().map_err(|error| format!("cannot resolve benchmark binary: {error}"))?;
         let model = model.canonicalize().map_err(|error| format!("cannot resolve benchmark model: {error}"))?;
-        let identity = packs::binary_identity_for_launch(&binary)?;
-        let scan = super::scan_model(&model);
-        let model_arch = if self.model_arch.trim().is_empty() {
-            scan.as_ref().map(|scan| scan.arch.clone()).unwrap_or_default()
+        let cached_for_http = if http_boundary {
+            Some(packs::cached_capabilities_for_path(data_dir, &binary).ok_or_else(|| {
+                String::from("benchmark capabilities are not cached; run the pack probe first; no benchmark process was started")
+            })?)
         } else {
-            self.model_arch.clone()
+            None
+        };
+        let identity = packs::binary_identity_for_launch(&binary)?;
+        let scan = scan_bench_model_confined(&model, data_dir)?;
+        let scanned_arch = scan.as_ref().map(|scan| scan.arch.as_str()).unwrap_or("");
+        let (capabilities, model_arch) = if http_boundary {
+            sanitize_http_evidence(&self, cached_for_http, scanned_arch)?
+        } else {
+            let model_arch = if self.model_arch.trim().is_empty() {
+                scanned_arch.to_string()
+            } else {
+                self.model_arch.clone()
+            };
+            let capabilities = if self.capabilities == CapabilitySet::default() {
+                packs::cached_capabilities_for_path(data_dir, &binary)
+                    .ok_or_else(|| String::from("benchmark capabilities are not cached; run the pack probe first; no benchmark process was started"))?
+            } else {
+                self.capabilities.clone()
+            };
+            (capabilities, model_arch)
         };
         let mut key = self.key.unwrap_or_else(BenchKey::defaults);
         if key.binary_sha256.is_empty() { key.binary_sha256 = identity.sha256; }
@@ -402,12 +595,6 @@ impl BenchRunRequest {
         if key.threads_batch == 0 || key.threads_batch == 1 && key.threads > 1 {
             key.threads_batch = key.threads;
         }
-        let capabilities = if self.capabilities == CapabilitySet::default() {
-            packs::cached_capabilities_for_path(data_dir, &binary)
-                .ok_or_else(|| String::from("benchmark capabilities are not cached; run the pack probe first; no benchmark process was started"))?
-        } else {
-            self.capabilities
-        };
         Ok(BenchSpec {
             binary_path: binary,
             model_path: model,
@@ -483,6 +670,22 @@ fn ascii_path(path: &Path) -> bool {
 pub fn build_benchmark_argv(spec: &BenchSpec, phase: BenchPhase, port: u16, slot_dir: &Path) -> Result<BuiltArgv, String> {
     let capabilities = &spec.capabilities;
     let key = &spec.key;
+    if let Some(flag) = capabilities.checkpoint_min_step_flag.as_deref() {
+        if !matches!(flag, "--checkpoint-min-step" | "-cms" | "--checkpoint-every-n-tokens") {
+            return Err(format!("unsupported benchmark checkpoint flag {flag}"));
+        }
+    }
+    validate_bench_key(key)?;
+    let cache_type_k = if key.cache_type_k.trim().is_empty() {
+        String::from("f16")
+    } else {
+        key.cache_type_k.trim().to_ascii_lowercase()
+    };
+    let cache_type_v = if key.cache_type_v.trim().is_empty() {
+        String::from("f16")
+    } else {
+        key.cache_type_v.trim().to_ascii_lowercase()
+    };
     let mut args = Vec::new();
     let mut warnings = Vec::new();
     push_capability_option(&mut args, capabilities, &["-m", "--model"], spec.model_path.display().to_string())?;
@@ -498,8 +701,8 @@ pub fn build_benchmark_argv(spec: &BenchSpec, phase: BenchPhase, port: u16, slot
     } else {
         warnings.push(String::from("batch thread flag is not present in the cached capability page"));
     }
-    if has_flag(capabilities, "-ctk") { push_option(&mut args, "-ctk", &key.cache_type_k); }
-    if has_flag(capabilities, "-ctv") { push_option(&mut args, "-ctv", &key.cache_type_v); }
+    if has_flag(capabilities, "-ctk") { push_option(&mut args, "-ctk", &cache_type_k); }
+    if has_flag(capabilities, "-ctv") { push_option(&mut args, "-ctv", &cache_type_v); }
     if let Some(flag) = if has_flag(capabilities, "-ngl") {
         Some("-ngl")
     } else if has_flag(capabilities, "--n-gpu-layers") {
@@ -534,7 +737,11 @@ pub fn build_benchmark_argv(spec: &BenchSpec, phase: BenchPhase, port: u16, slot
         };
         push_option(&mut args, flag, "off");
     }
-    let mode = key.load_mode.trim().to_ascii_lowercase();
+    let mode = if key.load_mode.trim().is_empty() {
+        String::from("mmap")
+    } else {
+        key.load_mode.trim().to_ascii_lowercase()
+    };
     if !matches!(mode.as_str(), "none" | "mmap" | "mlock" | "dio") {
         return Err(format!("unsupported benchmark load mode {mode}"));
     }
@@ -575,7 +782,11 @@ pub fn build_benchmark_argv(spec: &BenchSpec, phase: BenchPhase, port: u16, slot
             warnings.push(format!("spec mode {spec_mode} is active on a build without draft slot KV support (build >= b11669 required)"));
         }
         if has_flag(capabilities, "--spec-type") {
-            let upstream_mode = if spec_mode == "mtp" { "draft-mtp" } else { spec_mode.as_str() };
+            let upstream_mode = match spec_mode.as_str() {
+                "mtp" => "draft-mtp",
+                "mtp+ngram-mod" => "draft-mtp,ngram-mod",
+                other => other,
+            };
             push_option(&mut args, "--spec-type", upstream_mode);
         } else {
             warnings.push(String::from("spec mode is active but --spec-type is not in the capability page"));
@@ -606,8 +817,8 @@ pub struct BenchSweepConfig {
 }
 
 pub fn bounded_sweep_config(capabilities: &CapabilitySet, physical: u32, logical: u32) -> BenchSweepConfig {
-    let physical = physical.max(1);
-    let logical = logical.max(physical);
+    let physical = physical.max(1).min(MAX_BENCH_THREADS);
+    let logical = logical.max(physical).min(MAX_BENCH_THREADS);
     let mut thread_pairs = vec![(physical, logical)];
     if logical != physical { thread_pairs.push((logical, logical)); }
     let load_modes = if capabilities.supports_load_mode {
@@ -1166,10 +1377,18 @@ pub fn classify_disk_restore(
 }
 
 fn deterministic_prompt(target_tokens: u32) -> String {
-    let target_tokens = target_tokens.max(1);
-    let mut prompt = String::new();
-    while prompt.split_whitespace().count() < target_tokens as usize {
-        prompt.push_str("benchmark token ");
+    let target_tokens = target_tokens.clamp(1, MAX_BENCH_PROMPT_TOKENS) as usize;
+    let pairs = target_tokens / 2;
+    let odd = target_tokens % 2 == 1;
+    let pair_text = "benchmark token ";
+    let single_text = "benchmark ";
+    let capacity = pairs.saturating_mul(pair_text.len()) + if odd { single_text.len() } else { 0 };
+    let mut prompt = String::with_capacity(capacity);
+    for _ in 0..pairs {
+        prompt.push_str(pair_text);
+    }
+    if odd {
+        prompt.push_str(single_text);
     }
     prompt
 }
@@ -1460,9 +1679,22 @@ impl<C: BenchProcessController, H: BenchHttpClient, M: BenchMemorySampler> PackB
         self
     }
 
+    #[cfg(test)]
     pub fn run_request(&mut self, request: BenchRunRequest) -> Result<Vec<BenchRecord>, String> {
+        self.run_request_impl(request, false)
+    }
+
+    pub fn run_http_request(&mut self, request: BenchRunRequest) -> Result<Vec<BenchRecord>, String> {
+        self.run_request_impl(request, true)
+    }
+
+    fn run_request_impl(&mut self, request: BenchRunRequest, http_boundary: bool) -> Result<Vec<BenchRecord>, String> {
         let sweep = request.sweep;
-        let spec = request.into_spec(&self.data_dir, self.exe_dir.as_deref())?;
+        let spec = if http_boundary {
+            request.into_spec_http(&self.data_dir, self.exe_dir.as_deref())?
+        } else {
+            request.into_spec(&self.data_dir, self.exe_dir.as_deref())?
+        };
         if sweep {
             let (physical, logical, _) = crate::hardware::cpu_geometry();
             let specs = build_sweep_specs(&spec, physical as u32, logical as u32);
@@ -1477,6 +1709,7 @@ impl<C: BenchProcessController, H: BenchHttpClient, M: BenchMemorySampler> PackB
     }
 
     pub fn run(&mut self, spec: BenchSpec) -> Result<BenchRecord, String> {
+        validate_bench_spec_for_run(&spec)?;
         let spec = spec.normalized();
         self.next_run += 1;
         let run_dir = self.data_dir.join("engines").join("pack_bench_runs").join(format!("{}-{}", std::process::id(), self.next_run));
@@ -2120,5 +2353,159 @@ mod tests {
         let _ = crate::win::read_windows_tdr_status();
         let note = crate::engine::death_note("", None, 123);
         assert!(note.contains("windows TDR diagnostics"));
+    }
+
+    #[test]
+    fn batch2a2_request_bounds_reject_extreme_values_and_accept_high_ctx() {
+        let mut request = BenchRunRequest::default();
+        request.series_turns = MAX_BENCH_SERIES_TURNS + 1;
+        assert!(validate_bench_run_request(&request).is_err());
+        request = BenchRunRequest::default();
+        request.prompt_tokens = MAX_BENCH_PROMPT_TOKENS + 1;
+        assert!(validate_bench_run_request(&request).is_err());
+        request = BenchRunRequest::default();
+        request.ctx_size = Some(MAX_BENCH_CTX_SIZE + 1);
+        assert!(validate_bench_run_request(&request).is_err());
+        request = BenchRunRequest::default();
+        request.threads = Some(MAX_BENCH_THREADS + 1);
+        assert!(validate_bench_run_request(&request).is_err());
+        request = BenchRunRequest::default();
+        request.ctx_checkpoints = Some(MAX_BENCH_CTX_CHECKPOINTS + 1);
+        assert!(validate_bench_run_request(&request).is_err());
+        request = BenchRunRequest::default();
+        request.moe_cache_mib = MAX_BENCH_MOE_CACHE_MIB + 1;
+        assert!(validate_bench_run_request(&request).is_err());
+        request = BenchRunRequest::default();
+        request.estimated_restore_ms = MAX_BENCH_DURATION_MS + 1;
+        assert!(validate_bench_run_request(&request).is_err());
+        request = BenchRunRequest::default();
+        request.min_net_savings_ms = u64::MAX;
+        assert!(validate_bench_run_request(&request).is_err());
+        request = BenchRunRequest::default();
+        request.key = Some(BenchKey {
+            binary_sha256: String::from("../escape"),
+            ..BenchKey::defaults()
+        });
+        assert!(validate_bench_run_request(&request).is_err());
+        request = BenchRunRequest::default();
+        request.key = Some(BenchKey {
+            cache_type_k: String::from("f16 --evil"),
+            ..BenchKey::defaults()
+        });
+        assert!(validate_bench_run_request(&request).is_err());
+
+        request = BenchRunRequest::default();
+        request.series_turns = MAX_BENCH_SERIES_TURNS;
+        request.prompt_tokens = MAX_BENCH_PROMPT_TOKENS;
+        request.ctx_size = Some(MAX_BENCH_CTX_SIZE);
+        request.threads = Some(MAX_BENCH_THREADS);
+        request.ctx_checkpoints = Some(MAX_BENCH_CTX_CHECKPOINTS);
+        request.moe_cache_mib = MAX_BENCH_MOE_CACHE_MIB;
+        request.estimated_restore_ms = MAX_BENCH_DURATION_MS;
+        request.min_net_savings_ms = MAX_BENCH_DURATION_MS;
+        assert!(validate_bench_run_request(&request).is_ok());
+        request = BenchRunRequest::default();
+        request.series_turns = 0;
+        request.prompt_tokens = 0;
+        request.ctx_size = Some(0);
+        request.threads = Some(0);
+        request.ctx_checkpoints = Some(0);
+        assert!(validate_bench_run_request(&request).is_ok());
+    }
+
+    #[test]
+    fn batch2a2_deterministic_prompt_is_bounded_and_exact() {
+        for target in [1u32, 2, 3, 4, 1024, MAX_BENCH_PROMPT_TOKENS] {
+            let prompt = deterministic_prompt(target);
+            assert_eq!(prompt_token_count(&prompt), target);
+        }
+        assert_eq!(deterministic_prompt(4), "benchmark token benchmark token ");
+        assert_eq!(deterministic_prompt(1), "benchmark ");
+        let small = deterministic_prompt(1024);
+        let large = deterministic_prompt(MAX_BENCH_PROMPT_TOKENS);
+        assert_eq!(large.len(), small.len() * 64);
+        assert_eq!(prompt_token_count(&deterministic_prompt(u32::MAX)), MAX_BENCH_PROMPT_TOKENS);
+    }
+
+    #[test]
+    fn batch2a2_argv_rejects_untrusted_modes_and_flags() {
+        let slot = Path::new("slots");
+        let mut spec = fixture_spec();
+        spec.key.spec_mode = String::from("--evil");
+        assert!(build_benchmark_argv(&spec, BenchPhase::Warm, 27000, slot).is_err());
+        spec = fixture_spec();
+        spec.key.cache_type_k = String::from("f16 --evil");
+        assert!(build_benchmark_argv(&spec, BenchPhase::Warm, 27000, slot).is_err());
+        spec = fixture_spec();
+        spec.capabilities.checkpoint_min_step_flag = Some(String::from("--evil"));
+        assert!(build_benchmark_argv(&spec, BenchPhase::Warm, 27000, slot).is_err());
+        spec = fixture_spec();
+        spec.key.spec_mode = String::from("mtp+ngram-mod");
+        spec.key.cache_type_k = String::from("Q4_0");
+        let built = build_benchmark_argv(&spec, BenchPhase::Warm, 27000, slot).expect("valid argv");
+        assert!(built.args.windows(2).any(|pair| {
+            pair[0] == "--spec-type" && pair[1] == "draft-mtp,ngram-mod"
+        }));
+        assert!(built.args.windows(2).any(|pair| pair[0] == "-ctk" && pair[1] == "q4_0"));
+    }
+
+    #[test]
+    fn batch2a2_http_evidence_ignores_spoofed_capabilities_and_arch() {
+        let mut request = BenchRunRequest::default();
+        request.capabilities = CapabilitySet {
+            flags: vec![String::from("--evil")],
+            ..CapabilitySet::default()
+        };
+        request.model_arch = String::from("../spoof");
+        let cached = modern_capabilities();
+        let (capabilities, arch) = sanitize_http_evidence(&request, Some(cached.clone()), "scanned-arch")
+            .expect("scanned evidence wins");
+        assert_eq!(capabilities, cached);
+        assert_eq!(arch, "scanned-arch");
+        request.model_arch = String::from("ui-arch");
+        let (_, arch) = sanitize_http_evidence(&request, Some(cached.clone()), "")
+            .expect("sanitized UI fallback");
+        assert_eq!(arch, "ui-arch");
+        request.model_arch = String::from("../spoof");
+        assert!(sanitize_http_evidence(&request, Some(cached.clone()), "").is_err());
+        assert!(sanitize_http_evidence(&request, None, "scanned-arch").is_err());
+    }
+
+    #[test]
+    fn batch2a2_confined_shards_accept_valid_and_reject_escaping() {
+        let root = temp_dir("batch2a2-shards");
+        let data = root.join("data");
+        let models = root.join("models");
+        std::fs::create_dir_all(&data).expect("data dir");
+        std::fs::create_dir_all(&models).expect("models dir");
+        let bytes = crate::engine::bench_synthetic::synthetic_gguf("test-arch", 1, 1, 64);
+        let first = models.join("pack-00001-of-00002.gguf");
+        let second = models.join("pack-00002-of-00002.gguf");
+        std::fs::write(&first, &bytes).expect("first shard");
+        std::fs::write(&second, &bytes).expect("second shard");
+        let scan = scan_bench_model_confined(&first, &data).expect("confined shard group");
+        assert_eq!(scan.as_ref().map(|scan| scan.arch.as_str()), Some("test-arch"));
+        // A rejecting validator models an escaping sibling without a privileged symlink.
+        let rejecting = |candidate: &Path| {
+            if candidate == second.as_path() { None } else { Some(candidate.to_path_buf()) }
+        };
+        assert!(scan_bench_model_with_validator(&first, rejecting).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch2a2_sweep_bounds_are_capped() {
+        let config = bounded_sweep_config(&modern_capabilities(), u32::MAX, u32::MAX);
+        assert!(config.thread_pairs.iter().all(|(threads, batch)| {
+            *threads <= MAX_BENCH_THREADS && *batch <= MAX_BENCH_THREADS
+        }));
+        assert_eq!(config.ctx_checkpoints, vec![0, 8, 16, 32]);
+        let specs = build_sweep_specs(&fixture_spec(), u32::MAX, u32::MAX);
+        assert!(specs.len() <= MAX_SWEEP_RUNS);
+        assert!(specs.iter().all(|spec| {
+            spec.key.threads <= MAX_BENCH_THREADS
+                && spec.key.threads_batch <= MAX_BENCH_THREADS
+                && spec.key.ctx_checkpoints <= MAX_BENCH_CTX_CHECKPOINTS
+        }));
     }
 }
