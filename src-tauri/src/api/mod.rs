@@ -1752,22 +1752,28 @@ pub(crate) fn os_random(bytes: &mut [u8]) -> bool {
     }
 }
 
-/// Compare two tokens without leaking their length or their prefix through timing. Both sides are
-/// padded to the same length, so a wrong token costs the same work as a right one.
+fn constant_time_digest_eq(left: &str, right: &str) -> subtle::Choice {
+    use subtle::ConstantTimeEq;
+    let mut left_stream = crate::engine::moe_plan::Sha256Stream::new();
+    left_stream.update(left.as_bytes());
+    let left_digest = left_stream.finish_hex();
+    let mut right_stream = crate::engine::moe_plan::Sha256Stream::new();
+    right_stream.update(right.as_bytes());
+    let right_digest = right_stream.finish_hex();
+    // Both inputs are reduced to a fixed-size digest before comparison. This avoids the
+    // length-dependent early return in slice equality and compares every digest byte.
+    left_digest.as_bytes().ct_eq(right_digest.as_bytes())
+}
+
+pub(crate) fn constant_time_text_eq(left: &str, right: &str) -> bool {
+    constant_time_digest_eq(left, right).into()
+}
+
+/// Compare two tokens without leaking their contents through an early mismatch. Empty tokens keep
+/// the existing refusal contract, while both sides are still hashed before the final Choice is read.
 pub(crate) fn token_matches(given: &str, expected: &str) -> bool {
-    if given.is_empty() || expected.is_empty() {
-        return false;
-    }
-    let a = given.as_bytes();
-    let b = expected.as_bytes();
-    let width = a.len().max(b.len());
-    let mut diff = a.len() ^ b.len();
-    for index in 0..width {
-        let left = a.get(index).copied().unwrap_or(0);
-        let right = b.get(index).copied().unwrap_or(0);
-        diff |= usize::from(left ^ right);
-    }
-    diff == 0
+    let nonempty = subtle::Choice::from(u8::from(!given.is_empty() && !expected.is_empty()));
+    (constant_time_digest_eq(given, expected) & nonempty).into()
 }
 
 pub(crate) fn token_rejected() -> Response<BoxBody> {
@@ -8134,6 +8140,8 @@ mod pass9b_tests {
         let given = format!("a{}", "\0".repeat(256));
         assert!(!token_matches(&given, &expected), "a 256-byte length difference cannot be truncated to zero");
         assert!(token_matches("a", "a"));
+        assert!(constant_time_text_eq("", ""), "the general text comparator keeps empty equality");
+        assert!(!token_matches("", ""), "the token door still refuses empty tokens");
     }
 
     #[cfg(windows)]

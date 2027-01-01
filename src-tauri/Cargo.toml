@@ -39,6 +39,7 @@ socket2 = "0.6"
 # version below is the one Cargo.lock already pins as a transitive dependency, so nothing new is
 # fetched and the cached sources under target/ are reused.
 flate2 = "1.1.10"
+subtle = "2.6.1"
 
 # Stage 9.5b: the test-only mock engine. An example target is never built by `cargo build` and is
 # never copied into Release\; it exists so the in-crate integration test can raise a real process

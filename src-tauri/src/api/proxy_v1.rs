@@ -70,16 +70,7 @@ fn proxy_session(body: &Bytes) -> Option<String> {
 }
 
 fn secure_eq(left: &str, right: &str) -> bool {
-    let left = left.as_bytes();
-    let right = right.as_bytes();
-    let mut difference = left.len() ^ right.len();
-    let length = left.len().max(right.len());
-    for index in 0..length {
-        let a = left.get(index).copied().unwrap_or(0);
-        let b = right.get(index).copied().unwrap_or(0);
-        difference |= usize::from(a ^ b);
-    }
-    difference == 0
+    super::constant_time_text_eq(left, right)
 }
 
 /// The optional V1 key is supplied by the caller, never read from the environment in this pure
