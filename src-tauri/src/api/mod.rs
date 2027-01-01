@@ -6306,12 +6306,20 @@ pub(crate) async fn route(mut req: Request<Incoming>, ui_root: Arc<PathBuf>, sta
             json(value, status)
         }
         ("POST", "/api/tools/data_probe") => {
-            let (value, status) = verify_tools::data_probe(&state, &body);
-            json(value, status)
+            let worker_state = state.clone();
+            let worker_body = body.to_vec();
+            match tokio::task::spawn_blocking(move || verify_tools::data_probe(&worker_state, &worker_body)).await {
+                Ok((value, status)) => json(value, status),
+                Err(_) => json(serde_json::json!({ "status": "error", "reason": "the data probe worker was cancelled" }), StatusCode::INTERNAL_SERVER_ERROR),
+            }
         }
         ("POST", "/api/tools/sys_probe") => {
-            let (value, status) = verify_tools::sys_probe(&state, &body);
-            json(value, status)
+            let worker_state = state.clone();
+            let worker_body = body.to_vec();
+            match tokio::task::spawn_blocking(move || verify_tools::sys_probe(&worker_state, &worker_body)).await {
+                Ok((value, status)) => json(value, status),
+                Err(_) => json(serde_json::json!({ "status": "error", "reason": "the system probe worker was cancelled" }), StatusCode::INTERNAL_SERVER_ERROR),
+            }
         }
         // Stage 3: persistent modules, managed runtimes and outgoing MCP registry.
         ("GET", "/api/modules") => {
