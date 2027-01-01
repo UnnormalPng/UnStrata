@@ -1950,8 +1950,7 @@ pub(crate) fn file_outline(text: &str) -> Vec<Value> {
 
 /// Read one capture file back as text with a hard byte ceiling. A capture that never got written
 /// reads as empty, not as an error: the exit code and the status already say what happened.
-pub(crate) fn read_tool_file_bounded(path: &Path, cap: usize) -> String {
-    let Ok(file) = std::fs::File::open(path) else { return String::new(); };
+fn read_tool_file_handle_bounded(file: std::fs::File, cap: usize) -> String {
     let mut bytes = Vec::new();
     let limit = (cap as u64).saturating_add(1);
     if file.take(limit).read_to_end(&mut bytes).is_err() {
@@ -1963,6 +1962,11 @@ pub(crate) fn read_tool_file_bounded(path: &Path, cap: usize) -> String {
         return text;
     }
     decode_capture(&bytes)
+}
+
+pub(crate) fn read_tool_file_bounded(path: &Path, cap: usize) -> String {
+    let Ok(file) = std::fs::File::open(path) else { return String::new(); };
+    read_tool_file_handle_bounded(file, cap)
 }
 
 pub(crate) fn read_tool_file(path: &Path) -> String {
@@ -2960,10 +2964,21 @@ pub(crate) async fn tools_job_poll(state: &Arc<AppState>, body: &[u8]) -> (Value
         (answer, running, job.out_path.clone(), job.err_path.clone())
     };
     // Capture reads happen after the map guard is gone. A slow filesystem cannot block job_kill,
-    // job completion, or another poll while this request is waiting for disk.
+    // job completion, or another poll while this request is waiting for disk. The bytes are read
+    // before the settlement recheck, so a later path removal cannot turn a valid live read empty.
     if running {
-        let live_stdout = last_n_lines(&read_tool_file(&out_path), JOB_POLL_TAIL_LINES);
-        let live_stderr = last_n_lines(&read_tool_file(&err_path), JOB_POLL_TAIL_LINES);
+        let live_stdout = last_n_lines(
+            &std::fs::File::open(&out_path)
+                .map(|file| read_tool_file_handle_bounded(file, TOOL_FILE_READ_MAX_BYTES))
+                .unwrap_or_default(),
+            JOB_POLL_TAIL_LINES,
+        );
+        let live_stderr = last_n_lines(
+            &std::fs::File::open(&err_path)
+                .map(|file| read_tool_file_handle_bounded(file, TOOL_FILE_READ_MAX_BYTES))
+                .unwrap_or_default(),
+            JOB_POLL_TAIL_LINES,
+        );
         // The child may settle while the unlocked capture read is in progress. Re-read the record
         // before choosing the response: a settled record owns the final tails, not a deleted file.
         let settled = {
@@ -7653,6 +7668,60 @@ mod spool_guard_tests {
         drop(guard);
         sweep_tool_files(&root);
         assert!(!path.exists(), "the same fragment is cleaned after its writer is released");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn job_poll_reads_live_then_stored_tails() {
+        let root = std::env::temp_dir().join(format!("unstrata-job-poll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("job root");
+        let out = root.join("out.capture");
+        let err = root.join("err.capture");
+        std::fs::write(&out, b"live out\n").expect("stdout capture");
+        std::fs::write(&err, b"live err\n").expect("stderr capture");
+        let state = std::sync::Arc::new(AppState::new(root.clone(), root.join("data")));
+        let job = ToolJob {
+            id: String::from("job-test"),
+            pid: 0,
+            out_path: out.clone(),
+            err_path: err.clone(),
+            job: None,
+            started: std::time::Instant::now(),
+            command: String::from("test"),
+            cwd: root.clone(),
+            timeout_sec: 1,
+            status: String::from("running"),
+            exit_code: -1,
+            reason: String::new(),
+            duration_ms: 0,
+            stdout_tail: String::from("stored out"),
+            stderr_tail: String::from("stored err"),
+        };
+        state.tools_jobs.lock().expect("jobs").insert(job.id.clone(), job);
+        let body = br#"{"job_id":"job-test"}"#;
+        let (value, status) = tools_job_poll(&state, body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["stdout"], serde_json::json!("live out"));
+        assert_eq!(value["stderr"], serde_json::json!("live err"));
+        {
+            let mut jobs = state.tools_jobs.lock().expect("jobs");
+            let job = jobs.get_mut("job-test").expect("job");
+            job.status = String::from("finished");
+            job.exit_code = 0;
+            job.duration_ms = 42;
+            job.stdout_tail = String::from("final out");
+            job.stderr_tail = String::from("final err");
+            job.reason = String::from("done");
+        }
+        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(&err);
+        let (value, status) = tools_job_poll(&state, body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["stdout"], serde_json::json!("final out"));
+        assert_eq!(value["stderr"], serde_json::json!("final err"));
+        assert_eq!(value["duration_ms"], serde_json::json!(42));
+        assert!(state.tools_jobs.lock().expect("jobs").is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
