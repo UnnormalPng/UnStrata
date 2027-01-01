@@ -19,7 +19,7 @@ pub(crate) fn wider_reader(bytes: &[u8], ext: &str) -> Option<(String, String, S
     if ext == "csv" || ext == "tsv" || ext == "jsonl" { return Some(delimited(bytes, ext)); }
     if ext == "html" || ext == "htm" || ext == "svg" || ext == "rtf" { return Some(markup(bytes, ext)); }
     if ext == "ipynb" { return Some(notebook(bytes)); }
-    if ext == "sqlite" || ext == "sqlite3" || ext == "db" { return Some(schema_scan(bytes)); }
+    if ext == "sqlite" || ext == "sqlite3" || ext == "db" { return schema_scan(bytes); }
     None
 }
 
@@ -178,7 +178,10 @@ fn quoted_strings(text: &str) -> Vec<String> {
 /// A sqlite file as its printable schema: the CREATE TABLE statements are plain text in the file, so a
 /// scan finds them without any b-tree engine. Only what is readable is answered; the rest of the
 /// database stays on disk where a tool can query it properly.
-fn schema_scan(bytes: &[u8]) -> (String, String, String) {
+fn schema_scan(bytes: &[u8]) -> Option<(String, String, String)> {
+    if !bytes.starts_with(b"SQLite format 3\0") {
+        return None;
+    }
     let text = String::from_utf8_lossy(bytes).to_string().to_lowercase();
     let mut found: Vec<String> = Vec::new();
     let mut rest = text.to_string();
@@ -193,10 +196,10 @@ fn schema_scan(bytes: &[u8]) -> (String, String, String) {
             break;
         }
     }
-    if found.is_empty() { return ("sqlite".to_string(), "".to_string(), "no printable CREATE TABLE found in this database".to_string()); }
+    if found.is_empty() { return None; }
     let mut kept: Vec<String> = Vec::new();
     for statement in found.iter().take(40) { kept.push(statement.to_string()); }
-    ("sqlite".to_string(), kept.join("; ").to_string(), format!("{} table(s) declared; schema only, the rows were not read", kept.len()))
+    Some(("sqlite".to_string(), kept.join("; ").to_string(), format!("{} table(s) declared; schema only, the rows were not read", kept.len())))
 }
 
 // ---------------------------------------------------------------- the tests

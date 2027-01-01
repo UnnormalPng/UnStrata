@@ -446,6 +446,36 @@ pub(crate) fn success_shape(path_text: &str, resolved_text: &str, format: &str, 
     )
 }
 
+fn has_binary_control(bytes: &[u8]) -> bool {
+    bytes.iter().take(4096).any(|byte| {
+        *byte == 0 || (*byte < 32 && !matches!(*byte, 9 | 10 | 13))
+    })
+}
+
+fn binary_fallback_error(ext: &str, bytes: &[u8]) -> Option<(Value, StatusCode)> {
+    let binary_shape = matches!(
+        ext,
+        "zip" | "tar" | "gz" | "tgz" | "pdf" | "pptx" | "odp" | "odt" | "ods" | "epub" | "sqlite" | "sqlite3" | "db"
+    ) || bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"%PDF")
+        || has_binary_control(bytes);
+    if !binary_shape {
+        return None;
+    }
+    Some((
+        extract_error(format!("native reader declined for .{ext}; refusing lossy text fallback for a binary file")),
+        StatusCode::from_u16(422).unwrap_or(StatusCode::BAD_REQUEST),
+    ))
+}
+
+fn text_binary_error(ext: &str, bytes: &[u8]) -> Option<(Value, StatusCode)> {
+    let text_format = matches!(ext, "csv" | "tsv" | "jsonl" | "html" | "htm" | "svg" | "rtf" | "ipynb" | "fb2");
+    if !text_format || !has_binary_control(bytes) {
+        return None;
+    }
+    binary_fallback_error(ext, bytes)
+}
+
 pub(crate) fn extract_document(state: &AppState, body: &[u8]) -> (Value, StatusCode) {
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
@@ -504,6 +534,9 @@ pub(crate) fn extract_document(state: &AppState, body: &[u8]) -> (Value, StatusC
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
+    if let Some(refusal) = text_binary_error(&ext, &bytes) {
+        return refusal;
+    }
     let zipped = bytes.starts_with(b"PK\x03\x04");
     let mut zip_budget = ZipReadBudget::new(EXTRACT_MAX_FILE_BYTES as usize);
 
@@ -538,10 +571,16 @@ pub(crate) fn extract_document(state: &AppState, body: &[u8]) -> (Value, StatusC
     } else if ext == "pptx" || ext == "odp" || ext == "odt" || ext == "ods" || ext == "epub" || ext == "fb2" {
         // These shapes ship as zipped XML or one XML document: the office reader next door names the parts
         // each format keeps its words in, so a deck answers headings plus speaker notes and a sheet answers
-        // its rows with the total counted. When that reader declines, the file is read as text below.
+        // its rows with the total counted. A declined binary shape is refused; only genuine text
+        // fallback remains for textual formats such as FB2.
         match super::extract_office::office_reader(&bytes, &ext) {
             Some((_shape, body, note)) => (ext.as_str(), body, note),
-            None => ("text", strip_bom(&String::from_utf8_lossy(&bytes)).to_string(), format!("read as text ({ext})")),
+            None => {
+                if let Some(refusal) = binary_fallback_error(&ext, &bytes) {
+                    return refusal;
+                }
+                ("text", strip_bom(&String::from_utf8_lossy(&bytes)).to_string(), format!("read as text ({ext})"))
+            }
         }
     } else if ext == "zip" || ext == "tar" || ext == "gz" || ext == "tgz" {
         // An archive answers with its shape: the names it carries and their sizes, up to a ceiling, with
@@ -549,7 +588,12 @@ pub(crate) fn extract_document(state: &AppState, body: &[u8]) -> (Value, StatusC
         // the folder beats dumping its payload into the prompt.
         match super::extract_archive::archive_listing(&bytes, &ext) {
             Some((_shape, body, note)) => (ext.as_str(), body, note),
-            None => ("text", strip_bom(&String::from_utf8_lossy(&bytes)).to_string(), format!("read as text ({ext})")),
+            None => {
+                if let Some(refusal) = binary_fallback_error(&ext, &bytes) {
+                    return refusal;
+                }
+                ("text", strip_bom(&String::from_utf8_lossy(&bytes)).to_string(), format!("read as text ({ext})"))
+            }
         }
     } else if ext == "pdf" {
         // A PDF answers as its words, not its bytes: the reader next door inflates the streams that
@@ -558,7 +602,12 @@ pub(crate) fn extract_document(state: &AppState, body: &[u8]) -> (Value, StatusC
         // of pushing binary into the prompt.
         match super::extract_pdf::pdf_reader(&bytes) {
             Some((shape, body_text, note)) => (match shape.as_str() { "scanned_pdf" => "scanned_pdf", _ => ext.as_str() }, body_text, note),
-            None => ("text", strip_bom(&String::from_utf8_lossy(&bytes)).to_string(), format!("read as text ({ext})")),
+            None => {
+                if let Some(refusal) = binary_fallback_error(&ext, &bytes) {
+                    return refusal;
+                }
+                ("text", strip_bom(&String::from_utf8_lossy(&bytes)).to_string(), format!("read as text ({ext})"))
+            }
         }
     } else if ext == "csv" || ext == "tsv" || ext == "jsonl" || ext == "html" || ext == "htm" || ext == "svg" || ext == "rtf" || ext == "ipynb" || ext == "sqlite" || ext == "sqlite3" || ext == "db" {
         // The wider readers own these shapes: a table keeps its header, its first rows and its last
@@ -584,7 +633,12 @@ pub(crate) fn extract_document(state: &AppState, body: &[u8]) -> (Value, StatusC
         };
         match parts {
             Some((_wider_format, wider_text, wider_note)) => (ext.as_str(), wider_text, format!("{}{}", wider_note, wal_note)),
-            None => ("text", strip_bom(&String::from_utf8_lossy(&bytes)).to_string(), format!("read as text ({ext}){wal_note}")),
+            None => {
+                if let Some(refusal) = binary_fallback_error(&ext, &bytes) {
+                    return refusal;
+                }
+                ("text", strip_bom(&String::from_utf8_lossy(&bytes)).to_string(), format!("read as text ({ext}){wal_note}"))
+            }
         }
     } else if EXTRACT_TEXT_EXT.contains(&ext.as_str()) || !bytes.iter().take(4096).any(|byte| *byte == 0) {
         (

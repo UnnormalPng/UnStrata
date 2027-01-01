@@ -3045,6 +3045,38 @@ fn reply_parts(reply: &compat::Reply) -> (serde_json::Value, StatusCode) {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn recognized_binary_readers_never_fall_back_to_lossy_text() {
+        let dir = std::env::temp_dir().join(format!("unstrata-v2-extract-refusal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let state = crate::AppState::new(dir.clone(), dir.join("data"));
+        std::fs::write(dir.join("bad.pdf"), b"not a pdf\x00").expect("bad pdf");
+        std::fs::write(dir.join("bad.zip"), b"not a zip\x00").expect("bad zip");
+        std::fs::write(dir.join("bad.pptx"), b"not a deck\x00").expect("bad deck");
+        std::fs::write(dir.join("bad.sqlite"), b"not a database\x00").expect("bad database");
+        std::fs::write(dir.join("fake.sqlite"), b"CREATE TABLE notes (id INTEGER);").expect("fake database");
+        std::fs::write(dir.join("binary.csv"), b"a,b\x01").expect("binary csv");
+        std::fs::write(dir.join("plain.fb2"), b"plain text\n").expect("plain fb2");
+        let (pdf, pdf_status) = extract_document(&state, br#"{"path":"bad.pdf"}"#);
+        let (zip, zip_status) = extract_document(&state, br#"{"path":"bad.zip"}"#);
+        let (office, office_status) = extract_document(&state, br#"{"path":"bad.pptx"}"#);
+        let (database, database_status) = extract_document(&state, br#"{"path":"bad.sqlite"}"#);
+        let (fake, fake_status) = extract_document(&state, br#"{"path":"fake.sqlite"}"#);
+        let (csv, csv_status) = extract_document(&state, br#"{"path":"binary.csv"}"#);
+        let (text, text_status) = extract_document(&state, br#"{"path":"plain.fb2"}"#);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(pdf_status, StatusCode::from_u16(422).unwrap(), "a declined PDF must not become binary text: {pdf}");
+        assert_eq!(zip_status, StatusCode::from_u16(422).unwrap(), "a declined ZIP must not become binary text: {zip}");
+        assert_eq!(office_status, StatusCode::from_u16(422).unwrap(), "a declined Office file must not become binary text: {office}");
+        assert_eq!(database_status, StatusCode::from_u16(422).unwrap(), "a declined database must not become binary text: {database}");
+        assert_eq!(fake_status, StatusCode::from_u16(422).unwrap(), "text with CREATE TABLE is not a SQLite database: {fake}");
+        assert_eq!(csv_status, StatusCode::from_u16(422).unwrap(), "binary bytes in CSV must not become text: {csv}");
+        assert_eq!(text_status, StatusCode::OK, "a genuine text FB2 fallback remains compatible: {text}");
+        assert_eq!(text["format"], "text");
+        assert_eq!(text["content"], "plain text\n");
+    }
+
     /// A document written by hand can leave an empty element self-closed and end a numeric reference
     /// without its semicolon. Both used to be read as content: the first handed the next element's markup
     /// to the model, the second cut past the end of the text. The prose has to stay clean either way.
