@@ -343,6 +343,30 @@ pub fn content_range_facts(header: &str) -> Option<(u64, u64, Option<u64>)> {
     Some((first, last, total))
 }
 
+fn partial_range_error(offset: u64, expected: u64, header: Option<&str>) -> Option<String> {
+    let Some(header) = header else {
+        return Some(String::from("the server answered 206 without a Content-Range; the fragment was left untouched"));
+    };
+    let Some((first, last, total)) = content_range_facts(header) else {
+        return Some(String::from("the server answered 206 with an invalid Content-Range; the fragment was left untouched"));
+    };
+    if first != offset {
+        return Some(format!("the server answered the Range ask with a Content-Range that starts at {first} instead of {offset}; the fragment was left untouched so the next attempt can retry"));
+    }
+    if last < first {
+        return Some(String::from("the server answered 206 with a reversed Content-Range; the fragment was left untouched"));
+    }
+    if expected > 0 {
+        if total != Some(expected) {
+            return Some(format!("the answer's Content-Range does not name the repository size {expected}; the fragment was left untouched"));
+        }
+        if last >= expected {
+            return Some(String::from("the answer's Content-Range extends past the repository size; the fragment was left untouched"));
+        }
+    }
+    None
+}
+
 /// The ceiling a fetch with NO named size may grow the fragment to. The repository names the size of
 /// every LFS weight it serves, so the normal ceiling is that exact size; this fallback exists only
 /// for the size-less case, where an unbounded stream would let a hostile or buggy server fill the
@@ -458,34 +482,13 @@ pub async fn stream_resume(
                 let _ = sidecar_write(meta, &PartSidecar { etag: fresh.clone(), ..want.clone() });
             }
         }
-        // The Content-Range gate, BEFORE a single 206 byte is appended: the answer must name the
-        // range the fragment sits at. A start that does not match is not this file's tail, and a
-        // total that contradicts the named size means the file changed mid-transfer; both are
-        // refused with the fragment left untouched, never appended to.
+        // The Content-Range gate, BEFORE a single 206 byte is appended. RFC 9110 requires this
+        // header on a partial response; refusing a missing or malformed one prevents an unverified
+        // slice from being glued onto the fragment before the final size/hash gate runs.
         if status == 206 {
-            if let Some(cr) = response.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()) {
-                match content_range_facts(cr) {
-                    Some((first, _last, total)) => {
-                        if first != offset {
-                            return Err(format!(
-                                "the server answered the Range ask with a Content-Range that starts at {first} instead of {offset}; the fragment was left untouched so the next attempt can retry"
-                            ));
-                        }
-                        if want.expected_size > 0 {
-                            if let Some(t) = total {
-                                if t != want.expected_size {
-                                    return Err(format!(
-                                        "the answer's Content-Range totals {t} bytes but the repository names {}",
-                                        want.expected_size
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    // A 206 without a parseable Content-Range: nothing to verify against here;
-                    // the size, hash and GGUF gates still check every byte before the rename.
-                    None => {}
-                }
+            let header = response.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok());
+            if let Some(reason) = partial_range_error(offset, want.expected_size, header) {
+                return Err(reason);
             }
         }
         match range_outcome(status, offset, want.expected_size) {
@@ -1145,6 +1148,17 @@ mod tests {
         assert_eq!(content_range_facts("items 0-9/10"), None, "a non-byte unit is not this shape");
         assert_eq!(content_range_facts("bytes abc/10"), None, "a non-numeric range is not this shape");
         assert_eq!(content_range_facts("garbage"), None);
+    }
+
+    #[test]
+    fn partial_range_gate_rejects_missing_or_contradictory_metadata() {
+        assert!(partial_range_error(5000, 10000, None).is_some(), "a 206 without Content-Range is refused");
+        assert!(partial_range_error(5000, 10000, Some("garbage")).is_some());
+        assert!(partial_range_error(5000, 10000, Some("bytes 0-9999/10000")).is_some());
+        assert!(partial_range_error(5000, 10000, Some("bytes 5000-9999/*")).is_some(), "a known repository size must be named");
+        assert!(partial_range_error(5000, 10000, Some("bytes 5000-10000/10000")).is_some(), "the range cannot extend past the file");
+        assert!(partial_range_error(5000, 10000, Some("bytes 5000-9999/10000")).is_none());
+        assert!(partial_range_error(5000, 0, Some("bytes 5000-9999/*")).is_none(), "unknown total sizes remain supported");
     }
 
     /// The completion gate runs before the rename: size, then hash, then the GGUF end. A fragment
