@@ -967,6 +967,51 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn abandoned_runtime_lock_allows_a_clean_retry() {
+        const ROOT_ENV: &str = "UNSTRATA_TEST_ABANDONED_LOCK_ROOT";
+        const OWNER_ENV: &str = "UNSTRATA_TEST_ABANDONED_LOCK_OWNER";
+        if matches!(std::env::var(OWNER_ENV), Ok(value) if value == "1") {
+            let root = PathBuf::from(std::env::var(ROOT_ENV).expect("owner root"));
+            let data = root.join("data");
+            std::fs::create_dir_all(&data).expect("owner data");
+            let _guard = acquire_runtime_lock(&data, "abandoned-test", "1").expect("owner lock");
+            std::fs::write(root.join("owner-ready"), b"ready").expect("owner ready marker");
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            std::process::exit(0);
+        }
+        let root = scratch("abandoned-lock");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).expect("data root");
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "api::managed_runtimes::tests::abandoned_runtime_lock_allows_a_clean_retry",
+                "--test-threads=1",
+            ])
+            .env(ROOT_ENV, &root)
+            .env(OWNER_ENV, "1")
+            .spawn()
+            .expect("abandoned owner process");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !root.join("owner-ready").exists() {
+            assert!(std::time::Instant::now() < deadline, "owner did not acquire the lock");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let abandoned = acquire_runtime_lock(&data_dir, "abandoned-test", "1");
+        let status = child.wait().expect("owner process wait");
+        assert!(status.success(), "owner process failed: {status}");
+        match abandoned {
+            Err(message) => assert!(message.contains("previous runtime owner exited"), "{message}"),
+            Ok(_) => panic!("the first wait must report the abandoned owner"),
+        }
+        let retry = acquire_runtime_lock(&data_dir, "abandoned-test", "1");
+        assert!(retry.is_ok(), "releasing the abandoned wait must permit retry");
+        drop(retry);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     #[test]
     fn absent_ffmpeg_is_an_honest_capability_missing_result() {
         let root = scratch("absent");
