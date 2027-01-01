@@ -35,9 +35,9 @@ pub(crate) fn wants_web_search(body: &Value) -> bool {
     body["query"].as_str().unwrap_or("").trim() != ""
 }
 
-/// The pooled HTTPS client for Exa. The budget lives on the client, not on the call: 3 s to open
-/// the connection, 10 s for the whole exchange. One client is built once and reused, so a search
-/// does not rebuild TLS state per request.
+/// The pooled client for public search providers. The budget lives on the client, not on the call:
+/// 3 s to open the connection, 10 s for the whole exchange. Redirects are revalidated and DNS is
+/// guarded; an operator-configured proxy remains a separate trust boundary.
 pub(crate) fn exa_client() -> Option<&'static reqwest::Client> {
     static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
     CLIENT
@@ -45,6 +45,8 @@ pub(crate) fn exa_client() -> Option<&'static reqwest::Client> {
             reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(WEB_SEARCH_TIMEOUT_SECS))
                 .connect_timeout(std::time::Duration::from_secs(WEB_SEARCH_CONNECT_TIMEOUT_SECS))
+                .redirect(guarded_redirect_policy(DomainGate { allow: Vec::new(), deny: Vec::new() }))
+                .dns_resolver(std::sync::Arc::new(SsrfGuardResolver))
                 .build()
                 .ok()
         })
@@ -1639,6 +1641,26 @@ fn percent_encode(text: &str) -> String {
     out
 }
 
+fn searxng_origin_allowed(origin: &reqwest::Url, target: &reqwest::Url) -> bool {
+    target.scheme() == origin.scheme()
+        && target.host_str() == origin.host_str()
+        && target.port_or_known_default() == origin.port_or_known_default()
+        && super::modular_tools::loopback_url(target.as_str())
+}
+
+fn searxng_redirect_policy(origin: &reqwest::Url) -> reqwest::redirect::Policy {
+    let origin = origin.clone();
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > WEB_MAX_REDIRECT_HOPS {
+            return attempt.error("too many SearXNG redirects");
+        }
+        if !searxng_origin_allowed(&origin, attempt.url()) {
+            return attempt.error("a SearXNG redirect must stay on the configured loopback origin");
+        }
+        attempt.follow()
+    })
+}
+
 async fn search_via_searxng(state: &AppState, query: &str, num: usize) -> Result<Vec<Value>, String> {
     let config = web_config(state);
     let base = config["searxngUrl"].as_str().unwrap_or("").trim().to_string();
@@ -1649,11 +1671,36 @@ async fn search_via_searxng(state: &AppState, query: &str, num: usize) -> Result
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err(String::from("the SearXNG address must be http:// or https://"));
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(String::from("credentials in the SearXNG address are refused"));
+    }
+    let local = super::modular_tools::loopback_url(&base);
+    if !local {
+        if let Err(reason) = read_page_target(&base) {
+            return Err(format!("the SearXNG address was refused: {reason}"));
+        }
+    }
     // The one place a local address is allowed to answer: the person's own SearXNG, enabled by
-    // them in Settings. The page reader keeps refusing loopback; this door does not fetch pages.
+    // them in Settings. Public addresses use the guarded search client; loopback uses a resolver
+    // and a same-origin redirect policy so a redirect cannot become a new network boundary.
     let url = format!("{}/search?q={}&format=json&limit={}", base.trim_end_matches('/'), percent_encode(query), num);
-    let Some(client) = exa_client() else {
-        return Err(String::from("the hardened SearXNG client could not be built"));
+    let client = if local {
+        match reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(WEB_SEARCH_TIMEOUT_SECS))
+            .connect_timeout(std::time::Duration::from_secs(WEB_SEARCH_CONNECT_TIMEOUT_SECS))
+            .redirect(searxng_redirect_policy(&parsed))
+            .dns_resolver(std::sync::Arc::new(super::modular_tools::LoopbackResolver))
+            .no_proxy()
+            .build()
+        {
+            Ok(client) => client,
+            Err(err) => return Err(format!("the loopback SearXNG client could not be built: {err}")),
+        }
+    } else {
+        match exa_client() {
+            Some(client) => client.clone(),
+            None => return Err(String::from("the hardened SearXNG client could not be built")),
+        }
     };
     let sent = client.get(&url).header(reqwest::header::USER_AGENT, WEB_SEARCH_USER_AGENT).send().await;
     let response = match sent {
@@ -2116,6 +2163,19 @@ mod tests {
             CappedBody::Read(bytes) => assert_eq!(bytes.len(), 1024, "a small body reads whole"),
             other => panic!("a 1 KiB body reads clean: {other:?}"),
         }
+    }
+
+    #[test]
+    fn loopback_searxng_redirects_stay_on_one_origin() {
+        let origin = reqwest::Url::parse("http://127.0.0.1:8080/base").expect("origin");
+        let same = reqwest::Url::parse("http://127.0.0.1:8080/search?q=x").expect("same origin");
+        let other_port = reqwest::Url::parse("http://127.0.0.1:8081/search").expect("other port");
+        let other_host = reqwest::Url::parse("http://localhost:8080/search").expect("other host");
+        let private = reqwest::Url::parse("http://169.254.169.254/").expect("private target");
+        assert!(searxng_origin_allowed(&origin, &same));
+        assert!(!searxng_origin_allowed(&origin, &other_port));
+        assert!(!searxng_origin_allowed(&origin, &other_host));
+        assert!(!searxng_origin_allowed(&origin, &private));
     }
 
     #[test]
