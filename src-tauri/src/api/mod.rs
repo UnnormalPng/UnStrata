@@ -2540,6 +2540,12 @@ pub(crate) async fn transcribe(state: &AppState, wav: &[u8]) -> Value {
     match crate::process_runner::run_async(spec, cancel).await {
         Ok(output) if output.timed_out => serde_json::json!({ "text": "", "available": true, "reason": "whisper ran past its 20 s budget; nothing was returned." }),
         Ok(output) if output.cancelled => serde_json::json!({ "text": "", "available": true, "reason": "whisper was cancelled; nothing was returned." }),
+        Ok(output) if output.exit_code != 0 => serde_json::json!({
+            "text": "",
+            "available": true,
+            "reason": format!("whisper-cli exited with code {}; nothing was returned.", output.exit_code),
+            "stderr": output.stderr_text().trim().to_string(),
+        }),
         Ok(output) => {
             if let Some(reason) = output.cleanup_error {
                 return serde_json::json!({ "text": "", "available": true, "reason": format!("whisper-cli could not run: {reason}") });
@@ -2553,6 +2559,32 @@ pub(crate) async fn transcribe(state: &AppState, wav: &[u8]) -> Value {
             })
         }
         Err(err) => serde_json::json!({ "text": "", "available": true, "reason": format!("whisper-cli could not run: {err}") }),
+    }
+}
+
+#[cfg(test)]
+mod voice_exit_code_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn whisper_nonzero_exit_is_not_a_clean_transcription() {
+        let root = std::env::temp_dir().join(format!("unstrata-voice-exit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe = root.join("Release");
+        let data = root.join("data");
+        std::fs::create_dir_all(exe.join("bin")).expect("fake bin");
+        std::fs::create_dir_all(exe.join("models")).expect("fake models");
+        std::fs::copy(std::env::current_exe().expect("test executable"), exe.join("bin").join("whisper-cli.exe"))
+            .expect("fake whisper executable");
+        std::fs::write(exe.join("models").join("ggml-base.bin"), b"fixture").expect("fake model");
+        let state = AppState::new(exe, data);
+        let value = transcribe(&state, b"RIFF fixture").await;
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(value["text"], "");
+        assert!(
+            value["reason"].as_str().unwrap_or("").contains("exit"),
+            "a failed child must not be reported as a clean transcription: {value}"
+        );
     }
 }
 

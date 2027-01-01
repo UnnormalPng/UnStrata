@@ -235,6 +235,10 @@ async fn transcribe_clip(state: &AppState, path: &PathBuf, max_bytes: usize) -> 
             ("".to_string(), format!("whisper ran past its {} s budget; nothing was returned", AUDIO_TIMEOUT_SECONDS))
         }
         Ok(output) if output.cancelled => ("".to_string(), String::from("whisper was cancelled")),
+        Ok(output) if output.exit_code != 0 => (
+            "".to_string(),
+            format!("whisper-cli exited with code {}; nothing was returned", output.exit_code),
+        ),
         Ok(output) => {
             if let Some(reason) = output.cleanup_error {
                 ("".to_string(), format!("whisper-cli could not be waited on: {reason}"))
@@ -297,6 +301,9 @@ async fn sample_frames(state: &AppState, path: &PathBuf, video_fps: f64, max_byt
             return media_refused("ffmpeg could not sample this clip within its 30 s budget")
         }
         Ok(output) if output.cancelled => return media_refused("ffmpeg sampling was cancelled"),
+        Ok(output) if output.exit_code != 0 => {
+            return media_refused(format!("ffmpeg exited with code {}; no frames were returned", output.exit_code))
+        }
         Ok(output) => {
             if let Some(reason) = output.cleanup_error {
                 return media_refused(format!("ffmpeg could not be waited on: {reason}"));
