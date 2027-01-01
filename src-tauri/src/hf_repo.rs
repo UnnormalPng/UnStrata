@@ -131,7 +131,9 @@ pub fn gguf_meta(path: &Path) -> Value {
     let mut at = 24usize;
     let mut found: Vec<(String, Value)> = Vec::new();
     let mut experts: Vec<(String, u64)> = Vec::new();
-    for _ in 0..pairs.min(8192) {
+    let target = pairs.min(8192) as usize;
+    let mut parsed = 0usize;
+    for _ in 0..target {
         let Some(key) = read_string(&bytes, &mut at) else { break };
         let Some(vtype) = le_u32(&bytes, at) else { break };
         at += 4;
@@ -156,7 +158,9 @@ pub fn gguf_meta(path: &Path) -> Value {
                 }
             }
         }
+        parsed += 1;
     }
+    let complete = parsed == target && pairs <= 8192;
 
     let mut meta = json!({
         "status": "ok",
@@ -166,6 +170,10 @@ pub fn gguf_meta(path: &Path) -> Value {
         "bytes": std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
         "keys": found.iter().map(|(k, v)| json!({ "key": k, "value": v })).collect::<Vec<Value>>(),
     });
+    if !complete {
+        meta["truncated"] = json!(true);
+        meta["note"] = json!("the metadata walk stopped early; the returned keys are partial");
+    }
     if !experts.is_empty() {
         meta["moe"] = json!(true);
         meta["expertKeys"] = json!(experts.iter().map(|(k, n)| json!({ "key": k, "value": n })).collect::<Vec<Value>>());
@@ -1840,6 +1848,26 @@ mod tests {
         assert_eq!(head_file_choice(&rows3).as_deref(), Some("m.gguf"), "a projector is never the head file");
         assert_eq!(head_file_choice(&[json!({ "name": "readme.md", "bytes": 1 })]), None,
             "a listing without weight files probes nothing");
+    }
+
+    #[test]
+    fn incomplete_metadata_walk_is_marked_partial() {
+        use crate::download::gguf_fixture::TmpDir;
+        let tmp = TmpDir::new("hf-meta-partial");
+        let mut body = Vec::new();
+        body.extend_from_slice(b"GGUF");
+        body.extend_from_slice(&3u32.to_le_bytes());
+        body.extend_from_slice(&0u64.to_le_bytes());
+        body.extend_from_slice(&1u64.to_le_bytes());
+        let key = b"bad";
+        body.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        body.extend_from_slice(key);
+        body.extend_from_slice(&8u32.to_le_bytes());
+        body.extend_from_slice(&100u64.to_le_bytes());
+        let path = tmp.0.join("partial.gguf");
+        std::fs::write(&path, &body).unwrap();
+        let meta = gguf_meta(&path);
+        assert_eq!(meta["truncated"], json!(true), "a failed metadata walk must not look complete");
     }
 
     #[test]
