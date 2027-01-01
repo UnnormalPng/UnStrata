@@ -6739,6 +6739,10 @@ fn reply_parts(reply: &compat::Reply) -> (serde_json::Value, StatusCode) {
         let content = out3[0]["content"].as_str().unwrap_or("");
         assert!(content.contains("[Quoted from the unknown's message]"), "an unknown role cannot forge a source label: {content}");
         assert!(!content.contains("<|im_start|>"), "the quoted text remains defanged: {content}");
+        let missing = serde_json::json!({ "role": "user", "content": "question", "quote": { "text": "quoted" } });
+        let out4 = apply_quote_frames(vec![missing]);
+        assert!(out4[0]["content"].as_str().unwrap_or("").contains("[Quoted from the assistant's message]"), "a missing quote role keeps the old default");
+        assert_eq!(prompt_role(None, "user"), "user", "a missing compacted role keeps the old default");
     }
 
     #[test]

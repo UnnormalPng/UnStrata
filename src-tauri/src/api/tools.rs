@@ -422,7 +422,14 @@ pub(crate) fn spool_tool_output(tmp: &Path, nonce: u128, stream: &str, text: &st
         let _ = std::fs::remove_file(&path);
         return None;
     }
-    Some(path)
+    let text_path = path.with_extension("txt");
+    if text_path != path {
+        if path_has_reparse_point(&text_path, true) || std::fs::rename(&path, &text_path).is_err() {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+    }
+    Some(text_path)
 }
 
 /// Phase 9, item 4: the PowerShell shapes that make a healthy run look like a failure. Windows
@@ -1943,8 +1950,11 @@ pub(crate) fn sweep_tool_files(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        let capture = name.starts_with("tool-") && (name.ends_with(".out") || name.ends_with(".err"));
-        let spool = name.starts_with("tool-spool-") && name.ends_with(".txt");
+        let stamped = name.rsplit_once(".tmp.").map(|(_, tail)| {
+            !tail.is_empty() && tail.split('.').all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        }).unwrap_or(false);
+        let capture = name.starts_with("tool-") && (name.ends_with(".out") || name.ends_with(".err") || stamped);
+        let spool = name.starts_with("tool-spool-") && (name.ends_with(".txt") || stamped);
         if !capture && !spool {
             continue;
         }
@@ -7414,6 +7424,22 @@ mod checkpoint_guard_tests {
         let (_value, status) = restore_checkpoint(&state, "ckpt-safe", "files");
         assert_ne!(status, StatusCode::OK, "an invalid blob name is refused");
         assert_eq!(std::fs::read(&victim).expect("victim bytes"), b"keep me");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod spool_guard_tests {
+    use super::*;
+
+    #[test]
+    fn spool_files_keep_a_text_suffix_and_their_bytes() {
+        let root = std::env::temp_dir().join(format!("unstrata-spool-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("spool root");
+        let path = spool_tool_output(&root, 42, "stdout", "captured text").expect("spool file");
+        assert!(path.file_name().unwrap().to_string_lossy().ends_with(".txt"), "the public spool name stays text: {}", path.display());
+        assert_eq!(std::fs::read_to_string(&path).expect("spool bytes"), "captured text");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
