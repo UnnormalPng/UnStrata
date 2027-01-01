@@ -198,7 +198,7 @@ pub fn listed(name: &str, allowed: &[String]) -> bool {
 /// The refusal for a label that commits something, unless the caller echoed this turn's token. WHY labels
 /// and not handles: the confirmation has to be tied to what is about to be pressed, and a handle number
 /// carries no meaning - the label is the word the human reads.
-pub fn destructive_gate(state: &crate::AppState, session_id: &str, turn_id: &str, label: &str, token: &str) -> Option<String> {
+fn destructive_gate_impl(state: &crate::AppState, session_id: &str, turn_id: &str, label: &str, token: &str, consume: bool) -> Option<String> {
     let lowered = label.to_lowercase();
     let hit = DESTRUCTIVE_LABELS.iter().any(|needle| lowered.contains(needle));
     if !hit {
@@ -219,11 +219,23 @@ pub fn destructive_gate(state: &crate::AppState, session_id: &str, turn_id: &str
         return Some("refused: this turn's confirmation token was already consumed or expired".to_string());
     };
     if crate::api::token_matches(token, &nonce_hex(&nonce)) {
-        // Removal while holding the same mutex makes consumption atomic and single-use.
-        turn.nonce = None;
+        if consume {
+            // Removal while holding the same mutex makes consumption atomic and single-use.
+            turn.nonce = None;
+        }
         return None;
     }
     Some("refused: the label commits something outside the window; ask /api/desktop/status for this turn's token and echo it once the human has read the screen".to_string())
+}
+
+pub fn destructive_gate(state: &crate::AppState, session_id: &str, turn_id: &str, label: &str, token: &str) -> Option<String> {
+    destructive_gate_impl(state, session_id, turn_id, label, token, true)
+}
+
+/// Check the caller-described label without spending the one-use token. The actual desktop label is
+/// checked again by `destructive_gate`, which consumes it only after the target is resolved.
+pub(crate) fn destructive_gate_preview(state: &crate::AppState, session_id: &str, turn_id: &str, label: &str, token: &str) -> Option<String> {
+    destructive_gate_impl(state, session_id, turn_id, label, token, false)
 }
 
 /// Why an act may not run in this turn, or None when it may. WHY the untrusted stamp blocks at all: a page

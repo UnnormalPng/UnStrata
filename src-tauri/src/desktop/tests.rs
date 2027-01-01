@@ -78,6 +78,17 @@ fn a_label_that_commits_something_needs_the_token_of_this_turn() {
 }
 
 #[test]
+fn destructive_preview_leaves_the_token_for_the_resolved_target_gate() {
+    let _held = match TURN_TEST_LOCK.lock() { Ok(slot) => slot, Err(_) => return };
+    let state = crate::AppState::new(std::env::temp_dir(), std::env::temp_dir());
+    note_user_turn(&state, "session-preview", "turn-preview", "click Delete on the desktop", 1000u64);
+    let token = confirmation(&state, "session-preview", "turn-preview");
+    assert!(destructive_gate_preview(&state, "session-preview", "turn-preview", "Delete permanently", &token).is_none());
+    assert!(destructive_gate(&state, "session-preview", "turn-preview", "Delete permanently", &token).is_none(), "the resolved target consumes the token once");
+    assert!(destructive_gate(&state, "session-preview", "turn-preview", "Delete permanently", &token).is_some(), "a second act cannot reuse the spent token");
+}
+
+#[test]
 fn untrusted_text_read_in_a_turn_locks_the_acts_of_that_turn() {
     let _held = match TURN_TEST_LOCK.lock() { Ok(slot) => slot, Err(_) => return };
     let state = crate::AppState::new(std::env::temp_dir(), std::env::temp_dir());

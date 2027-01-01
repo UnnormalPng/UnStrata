@@ -270,7 +270,7 @@ pub(crate) async fn desktop_act(state: &std::sync::Arc<crate::AppState>, body: &
 
     // The destructive gate runs on the label the caller names, and again on the label this walk finds for
     // that handle: a caller may describe a control, but what gets pressed is what the desktop says it is.
-    match guard::destructive_gate(state, &session_id, &turn_id, label_asked.as_str(), token.as_str()) {
+    match guard::destructive_gate_preview(state, &session_id, &turn_id, label_asked.as_str(), token.as_str()) {
         Some(reason) => {
             guard::audit_note(format!("act refused: destructive label for {0}", action).as_str(), now);
             return (refusal(reason.as_str()), hyper::StatusCode::BAD_REQUEST);
