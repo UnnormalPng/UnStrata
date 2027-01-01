@@ -142,6 +142,77 @@ pub(crate) fn zip_entry_name_ok(name: &str) -> bool {
     true
 }
 
+pub(crate) struct ZipReadBudget {
+    remaining: usize,
+    exceeded: bool,
+}
+
+impl ZipReadBudget {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self { remaining: cap, exceeded: false }
+    }
+
+    pub(crate) fn exceeded(&self) -> bool {
+        self.exceeded
+    }
+
+    fn charge(&mut self, amount: usize) -> bool {
+        if self.exceeded || amount > self.remaining {
+            self.exceeded = true;
+            return false;
+        }
+        self.remaining -= amount;
+        true
+    }
+}
+
+/// Read only the central-directory declaration; this never inflates an entry.
+pub(crate) fn zip_entry_declared_size(zip: &[u8], wanted: &str) -> Option<usize> {
+    if !zip_entry_name_ok(wanted) {
+        return None;
+    }
+    let directory = zip_central_directory(zip)?;
+    let mut cursor = directory;
+    let mut entries_seen = 0usize;
+    while cursor + 46 <= zip.len() && u32_at(zip, cursor) == Some(0x0201_4b50) {
+        entries_seen += 1;
+        if entries_seen > ZIP_NAME_CAP {
+            return None;
+        }
+        let name_len = u16_at(zip, cursor + 28)? as usize;
+        let extra_len = u16_at(zip, cursor + 30)? as usize;
+        let comment_len = u16_at(zip, cursor + 32)? as usize;
+        let name = zip.get(cursor + 46..cursor + 46 + name_len)?;
+        if String::from_utf8_lossy(name).replace('\\', "/") == wanted {
+            return usize::try_from(u32_at(zip, cursor + 24)?).ok();
+        }
+        cursor += 46 + name_len + extra_len + comment_len;
+    }
+    None
+}
+
+/// Inflate one entry while charging its actual output to a per-archive budget. The declaration is
+/// checked first to stop obvious bombs; the actual size is charged again to catch lying headers.
+pub(crate) fn zip_entry_with_budget(
+    zip: &[u8],
+    wanted: &str,
+    budget: &mut ZipReadBudget,
+) -> Option<Vec<u8>> {
+    if budget.exceeded {
+        return None;
+    }
+    let declared = zip_entry_declared_size(zip, wanted)?;
+    if declared > budget.remaining {
+        budget.exceeded = true;
+        return None;
+    }
+    let raw = zip_entry(zip, wanted)?;
+    if !budget.charge(raw.len()) {
+        return None;
+    }
+    Some(raw)
+}
+
 /// One entry from the archive, unpacked. Stored entries are read as they are; deflated entries are
 /// unpacked by flate2's pure-Rust backend. A malformed or oversized entry is refused, not guessed.
 pub(crate) fn zip_entry(zip: &[u8], wanted: &str) -> Option<Vec<u8>> {
@@ -153,7 +224,12 @@ pub(crate) fn zip_entry(zip: &[u8], wanted: &str) -> Option<Vec<u8>> {
     }
     let directory = zip_central_directory(zip)?;
     let mut cursor = directory;
+    let mut entries_seen = 0usize;
     while cursor + 46 <= zip.len() && u32_at(zip, cursor) == Some(0x0201_4b50) {
+        entries_seen += 1;
+        if entries_seen > ZIP_NAME_CAP {
+            return None;
+        }
         let method = u16_at(zip, cursor + 10)?;
         let compressed = u32_at(zip, cursor + 20)? as usize;
         let name_len = u16_at(zip, cursor + 28)? as usize;
@@ -429,24 +505,25 @@ pub(crate) fn extract_document(state: &AppState, body: &[u8]) -> (Value, StatusC
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
     let zipped = bytes.starts_with(b"PK\x03\x04");
+    let mut zip_budget = ZipReadBudget::new(EXTRACT_MAX_FILE_BYTES as usize);
 
-    let (format, text, note) = if ext == "docx" || (zipped && zip_entry(&bytes, "word/document.xml").is_some()) {
-        let Some(xml) = zip_entry(&bytes, "word/document.xml").and_then(|raw| String::from_utf8(raw).ok()) else {
+    let (format, text, note) = if ext == "docx" || (zipped && zip_entry_with_budget(&bytes, "word/document.xml", &mut zip_budget).is_some()) {
+        let Some(xml) = zip_entry_with_budget(&bytes, "word/document.xml", &mut zip_budget).and_then(|raw| String::from_utf8(raw).ok()) else {
             return (
                 extract_error("word/document.xml is not in this archive; it is not a DOCX"),
                 StatusCode::from_u16(422).unwrap_or(StatusCode::BAD_REQUEST),
             );
         };
         ("docx", docx_text(strip_bom(&xml)), String::from("paragraphs joined by newlines"))
-    } else if ext == "xlsx" || (zipped && zip_entry(&bytes, "xl/worksheets/sheet1.xml").is_some()) {
+    } else if ext == "xlsx" || (zipped && zip_entry_with_budget(&bytes, "xl/worksheets/sheet1.xml", &mut zip_budget).is_some()) {
         let sheet_name = pick_sheet(&bytes);
-        let Some(sheet) = zip_entry(&bytes, &sheet_name).and_then(|raw| String::from_utf8(raw).ok()) else {
+        let Some(sheet) = zip_entry_with_budget(&bytes, &sheet_name, &mut zip_budget).and_then(|raw| String::from_utf8(raw).ok()) else {
             return (
                 extract_error(format!("{} is not in this archive; it is not a XLSX", sheet_name)),
                 StatusCode::from_u16(422).unwrap_or(StatusCode::BAD_REQUEST),
             );
         };
-        let shared = zip_entry(&bytes, "xl/sharedStrings.xml")
+        let shared = zip_entry_with_budget(&bytes, "xl/sharedStrings.xml", &mut zip_budget)
             .and_then(|raw| String::from_utf8(raw).ok());
         let rows = xlsx_text(shared.as_deref().map(strip_bom), strip_bom(&sheet));
         let sheets = zip_names(&bytes)
@@ -525,13 +602,19 @@ pub(crate) fn extract_document(state: &AppState, body: &[u8]) -> (Value, StatusC
         );
     };
 
+    if zip_budget.exceeded() {
+        return (
+            extract_error("archive decompression exceeded the total byte ceiling"),
+            StatusCode::from_u16(413).unwrap_or(StatusCode::BAD_REQUEST),
+        );
+    }
     let resolved_text = resolved.map(|p| p.display().to_string()).unwrap_or_default();
     success_shape(raw.unwrap_or(""), &resolved_text, format, &text, &note, max_bytes, bytes.len())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{zip_entry, zip_entry_name_ok};
+    use super::{zip_entry, zip_entry_declared_size, zip_entry_name_ok, zip_entry_with_budget, ZipReadBudget};
 
     /// A one-entry stored ZIP this release's reader can walk: a local header, one central-directory
     /// record and the end-of-directory record. The payload is stored (method 0), so the reader returns
@@ -617,5 +700,17 @@ mod tests {
         assert!(zip_entry(&zip, "../word/document.xml").is_none(), "a .. segment is refused");
         assert!(zip_entry(&zip, "/word/document.xml").is_none(), "a leading slash is refused");
         assert!(zip_entry(&zip, "C:/word/document.xml").is_none(), "a drive prefix is refused");
+    }
+
+    #[test]
+    fn zip_budget_rejects_declared_overflow_and_charges_actual_bytes() {
+        let zip = one_entry_zip("word/document.xml", b"hello");
+        assert_eq!(zip_entry_declared_size(&zip, "word/document.xml"), Some(5));
+        let mut exact = ZipReadBudget::new(5);
+        assert!(zip_entry_with_budget(&zip, "word/document.xml", &mut exact).is_some());
+        assert!(!exact.exceeded());
+        let mut tiny = ZipReadBudget::new(4);
+        assert!(zip_entry_with_budget(&zip, "word/document.xml", &mut tiny).is_none());
+        assert!(tiny.exceeded());
     }
 }

@@ -5,7 +5,7 @@
 //! project. The inflate step reuses flate2 next door (./extract.rs reads zips the same way), so nothing here
 //! raises an external tool and nothing shells out to a system archiver.
 
-use super::extract::{zip_entry_name_ok, zip_names, zip_entry};
+use super::extract::{zip_entry_declared_size, zip_entry_name_ok, zip_names};
 
 const ENTRY_CAP: usize = 500;
 const BLOCK: usize = 512;
@@ -57,10 +57,7 @@ fn zip_listing(zip: &[u8]) -> Option<(&str, String, String)> {
     if kept.len() == 0usize { return None; }
     let mut lines: Vec<String> = vec![];
     for at in 0..kept.len() {
-        let size = match zip_entry(zip, &kept[at]) {
-            Some(raw) => raw.len(),
-            None => 0usize,
-        };
+        let size = zip_entry_declared_size(zip, &kept[at]).unwrap_or(0usize);
         lines.push(format!("{} | {} bytes", kept[at], size));
     }
     let body = lines.join("\n").to_string();
@@ -235,6 +232,15 @@ mod guards {
         assert!(body.contains("src/app.rs | 12 bytes"), "the kept entry carries its size");
         assert!(!body.contains("node_modules"), "installed dependencies are not evidence about the project");
         assert_eq!(note, "2 entry(s) listed, 1 of 3 skipped", "the note counts what it dropped");
+    }
+
+    #[test]
+    fn zip_listing_uses_declared_sizes_without_inflating_payloads() {
+        let archive = crate::engine::updater::one_entry_zip("src/app.rs", b"fn main() {}");
+        let Some((_kind, body, _note)) = archive_listing(&archive, "zip") else {
+            panic!("a safe zip must answer");
+        };
+        assert!(body.contains("src/app.rs | 12 bytes"), "the declared entry size is reported without inflation");
     }
 
     #[test]

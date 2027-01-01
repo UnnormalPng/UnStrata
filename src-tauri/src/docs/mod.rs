@@ -51,13 +51,14 @@ pub(crate) fn suffix_of(name: &str) -> String {
 pub(crate) fn convert_bytes(bytes: &[u8], name: &str) -> Option<ConvertReport> {
     let ext = suffix_of(name);
     if bytes.len() > DOCS_MAX_FILE_BYTES { return None; }
+    let mut zip_budget = crate::api::extract::ZipReadBudget::new(DOCS_STREAM_CAP);
     // DOCX and XLSX keep their words in one XML part each inside the archive, and the walk that reads
     // those parts already ships in the attachment extractor (./api/extract.rs). Naming it here rather
     // than writing a second reader is what keeps the contract this door advertises true: the same bytes
     // answer the same text through /api/docs/convert as through /api/extract, and an archive that does
     // not carry the part it claims still answers 422 instead of an empty document.
     if ext == "docx" {
-        let Some(xml) = crate::api::extract::zip_entry(bytes, "word/document.xml").and_then(|raw| String::from_utf8(raw).ok()) else { return None; };
+        let Some(xml) = crate::api::extract::zip_entry_with_budget(bytes, "word/document.xml", &mut zip_budget).and_then(|raw| String::from_utf8(raw).ok()) else { return None; };
         let body_text = crate::api::extract::docx_text(crate::api::extract::strip_bom(&xml));
         let heading = first_heading_of(&body_text);
         let report = ConvertReport {
@@ -71,8 +72,9 @@ pub(crate) fn convert_bytes(bytes: &[u8], name: &str) -> Option<ConvertReport> {
     }
     if ext == "xlsx" {
         let sheet_name = crate::api::extract::pick_sheet(bytes);
-        let Some(sheet) = crate::api::extract::zip_entry(bytes, &sheet_name).and_then(|raw| String::from_utf8(raw).ok()) else { return None; };
-        let shared = crate::api::extract::zip_entry(bytes, "xl/sharedStrings.xml").and_then(|raw| String::from_utf8(raw).ok());
+        let Some(sheet) = crate::api::extract::zip_entry_with_budget(bytes, &sheet_name, &mut zip_budget).and_then(|raw| String::from_utf8(raw).ok()) else { return None; };
+        let shared = crate::api::extract::zip_entry_with_budget(bytes, "xl/sharedStrings.xml", &mut zip_budget).and_then(|raw| String::from_utf8(raw).ok());
+        if zip_budget.exceeded() { return None; }
         let body_text = crate::api::extract::xlsx_text(shared.as_deref().map(crate::api::extract::strip_bom), crate::api::extract::strip_bom(&sheet));
         let sheets = crate::api::extract::zip_names(bytes)
             .iter()
@@ -89,7 +91,8 @@ pub(crate) fn convert_bytes(bytes: &[u8], name: &str) -> Option<ConvertReport> {
         return Some(fit_report(report));
     }
     if ext == "pptx" || ext == "odt" || ext == "ods" || ext == "odp" || ext == "epub" || ext == "fb2" {
-        let Some(triple) = crate::api::extract_office::office_reader(bytes, &ext) else { return None };
+        let Some(triple) = crate::api::extract_office::office_reader_with_budget(bytes, &ext, DOCS_STREAM_CAP) else { return None };
+        if triple.2 == "archive decompression budget exceeded" { return None; }
         let kind = triple.0.clone();
         let body_text = triple.1.clone();
         let note = triple.2.clone();

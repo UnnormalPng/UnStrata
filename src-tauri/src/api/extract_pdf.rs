@@ -14,6 +14,7 @@ const PDF_TOTAL_CAP: usize = 24_000usize;
 // shown, but the raw stream is inflated before any of that happens, so this is the ceiling on how much
 // one stream may expand into before it is rejected as a bomb.
 const PDF_STREAM_CAP: usize = 1_048_576usize;
+const PDF_TOTAL_STREAM_CAP: usize = 8 * 1024 * 1024usize;
 
 /// Find a byte needle from an offset on. Byte-level because a compressed stream is not text yet, and
 /// decoding the whole file first would have mangled it already.
@@ -268,8 +269,10 @@ fn hex_strings_in_text(text: &str) -> Vec<String> {
 /// Decode every stream in the file into its text form, in document order. A FlateDecode stream is
 /// inflated (and rejected if it would exceed the ceiling); any other stream is read as lossy UTF-8. The
 /// dictionary that opens a stream names its filter just before the word `stream`.
-fn decode_streams(bytes: &[u8]) -> Vec<String> {
+fn decode_streams(bytes: &[u8]) -> (Vec<String>, bool) {
     let mut decoded: Vec<String> = vec![];
+    let mut total = 0usize;
+    let mut exceeded = false;
     let mut cursor = 0usize;
     while let Some(found) = find_bytes(bytes, b"stream", cursor) {
         cursor = found + 6;
@@ -287,10 +290,15 @@ fn decode_streams(bytes: &[u8]) -> Vec<String> {
             },
             false => String::from_utf8_lossy(segment).to_string(),
         };
+        if total.saturating_add(body.len()) > PDF_TOTAL_STREAM_CAP {
+            exceeded = true;
+            break;
+        }
+        total += body.len();
         decoded.push(body);
         cursor = stop;
     }
-    decoded
+    (decoded, exceeded)
 }
 
 /// The words a PDF shows, or nothing when the file is not a PDF at all. A scan answers with its own
@@ -298,7 +306,7 @@ fn decode_streams(bytes: &[u8]) -> Vec<String> {
 pub(crate) fn pdf_reader(bytes: &[u8]) -> Option<(String, String, String)> {
     if !bytes.starts_with(b"%PDF") { return None; }
     let pages = count_occurrences(bytes, b"/Type/Page");
-    let streams = decode_streams(bytes);
+    let (streams, stream_budget_exceeded) = decode_streams(bytes);
     // Collect every ToUnicode CMap before reading text, so a page written in another script is decoded
     // through its own mapping no matter which stream carries the CMap.
     let mut cmap: std::collections::HashMap<u16, String> = std::collections::HashMap::new();
@@ -313,11 +321,12 @@ pub(crate) fn pdf_reader(bytes: &[u8]) -> Option<(String, String, String)> {
     }
 
     if lines.is_empty() {
-        return Some((
-            "scanned_pdf".to_string(),
-            "".to_string(),
-            "no text operators in this file; it looks like a scanned page, and reading its pixels would need an image model this route never raises".to_string(),
-        ));
+        let note = if stream_budget_exceeded {
+            String::from("the archive stream budget was exceeded before any text operators were read")
+        } else {
+            String::from("no text operators in this file; it looks like a scanned page, and reading its pixels would need an image model this route never raises")
+        };
+        return Some(("scanned_pdf".to_string(), "".to_string(), note));
     }
     let kept = cap_lines(&lines[..]);
     let joined = kept.join("\n");
@@ -328,11 +337,12 @@ pub(crate) fn pdf_reader(bytes: &[u8]) -> Option<(String, String, String)> {
         },
         false => joined,
     };
-    Some((
-        "pdf".to_string(),
-        body,
-        format!("{} page(s) declared, {} line(s) of text read; streams inflated under the name FlateDecode", pages, kept.len()),
-    ))
+    let note = if stream_budget_exceeded {
+        format!("{} page(s) declared, {} line(s) of text read; the archive stream budget was exceeded and later streams were not read", pages, kept.len())
+    } else {
+        format!("{} page(s) declared, {} line(s) of text read; streams inflated under the name FlateDecode", pages, kept.len())
+    };
+    Some(("pdf".to_string(), body, note))
 }
 
 #[cfg(test)]
@@ -500,5 +510,15 @@ mod guards {
         let page = pdf_two_streams("<< /Type /ToUnicode >>", cmap, "<< /Type /Page >>", content);
         let (_kind, body, _note) = read_pdf(&page[..]);
         assert!(body.contains("\u{041F}"), "the valid mapping is still applied");
+    }
+
+    #[test]
+    fn pdf_total_stream_budget_stops_later_streams() {
+        let first = vec![b'x'; PDF_TOTAL_STREAM_CAP / 2];
+        let second = vec![b'y'; PDF_TOTAL_STREAM_CAP];
+        let page = pdf_two_streams("<< /Type /Page >>", &first, "<< /Type /Page >>", &second);
+        let (streams, exceeded) = decode_streams(&page);
+        assert!(exceeded, "the cumulative stream ceiling must bite");
+        assert_eq!(streams.len(), 1, "the stream past the budget is not decoded");
     }
 }

@@ -5,7 +5,7 @@
 //! subprocess or an interpreter: an office file is read in this process, which is what lets the answer stay
 //! small enough to sit beside a model instead of pushing a whole document through the context window.
 
-use super::extract::{zip_entry, zip_names, decode_xml_entities};
+use super::extract::{decode_xml_entities, zip_entry_with_budget, zip_names, ZipReadBudget};
 
 const SLIDE_CAP: usize = 40;
 const CHAPTER_CAP: usize = 12;
@@ -140,22 +140,38 @@ fn part_names_sorted(names: &[String], head: &str) -> Vec<String> {
 }
 
 pub(crate) fn office_reader(bytes: &[u8], ext: &str) -> Option<(String, String, String)> {
+    office_reader_with_budget(bytes, ext, super::extract::EXTRACT_MAX_FILE_BYTES as usize)
+}
+
+pub(crate) fn office_reader_with_budget(
+    bytes: &[u8],
+    ext: &str,
+    max_total_bytes: usize,
+) -> Option<(String, String, String)> {
+    let mut budget = ZipReadBudget::new(max_total_bytes);
     let found = match ext {
-        "pptx" => pptx_shape(bytes),
-        "odp" => odp_shape(bytes),
-        "odt" => odt_shape(bytes),
-        "ods" => ods_shape(bytes),
-        "epub" => epub_shape(bytes),
+        "pptx" => pptx_shape(bytes, &mut budget),
+        "odp" => odp_shape(bytes, &mut budget),
+        "odt" => odt_shape(bytes, &mut budget),
+        "ods" => ods_shape(bytes, &mut budget),
+        "epub" => epub_shape(bytes, &mut budget),
         "fb2" => fb2_shape(bytes),
         _ => None,
     };
+    if budget.exceeded() {
+        return Some((
+            ext.to_string(),
+            String::new(),
+            String::from("archive decompression budget exceeded"),
+        ));
+    }
     match found {
         Some((kind, body, note)) => Some((kind.to_string(), body, note)),
         None => None,
     }
 }
 
-fn pptx_shape(zip: &[u8]) -> Option<(&str, String, String)> {
+fn pptx_shape<'a>(zip: &'a [u8], budget: &mut ZipReadBudget) -> Option<(&'a str, String, String)> {
     let names = zip_names(zip);
     let slides = part_names_sorted(&names, "ppt/slides/slide");
     if slides.len() == 0usize { return None; }
@@ -163,13 +179,13 @@ fn pptx_shape(zip: &[u8]) -> Option<(&str, String, String)> {
     let mut notes_seen = 0usize;
     for at in 0..slides.len() {
         if at >= SLIDE_CAP { continue; }
-        let Some(raw) = zip_entry(zip, &slides[at]) else { continue; };
+        let Some(raw) = zip_entry_with_budget(zip, &slides[at], budget) else { continue; };
         let xml = String::from_utf8_lossy(&raw[..]).to_string();
         let body = texts_inside(&xml, "a:t").join(" ").trim().to_string();
         lines.push(format!("## Slide {}", at + 1));
         if body.len() > 0usize { lines.push(cut_line(&body, LINE_CHAR_CAP)); }
         let note_name = format!("ppt/notesSlides/notesSlide{}.xml", at + 1);
-        if let Some(raw_note) = zip_entry(zip, &note_name) {
+        if let Some(raw_note) = zip_entry_with_budget(zip, &note_name, budget) {
             let notes_xml = String::from_utf8_lossy(&raw_note[..]).to_string();
             let notes = texts_inside(&notes_xml, "a:t").join(" ").trim().to_string();
             if notes.len() > 0usize {
@@ -184,8 +200,8 @@ fn pptx_shape(zip: &[u8]) -> Option<(&str, String, String)> {
 
 // OpenDocument keeps one content.xml for every shape of document it ships, so the mimetype entry decides
 // which questions are worth asking rather than trusting a file name that could say anything.
-fn odf_kind(zip: &[u8]) -> &str {
-    let Some(raw) = zip_entry(zip, "mimetype") else { return ""; };
+fn odf_kind<'a>(zip: &'a [u8], budget: &mut ZipReadBudget) -> &'a str {
+    let Some(raw) = zip_entry_with_budget(zip, "mimetype", budget) else { return ""; };
     let text = String::from_utf8_lossy(&raw[..]).to_string();
     if text.contains("presentation") { return "odp"; }
     if text.contains("spreadsheet") { return "ods"; }
@@ -193,9 +209,9 @@ fn odf_kind(zip: &[u8]) -> &str {
     ""
 }
 
-fn odp_shape(zip: &[u8]) -> Option<(&str, String, String)> {
-    let Some(raw) = zip_entry(zip, "content.xml") else { return None; };
-    let kind = odf_kind(zip);
+fn odp_shape<'a>(zip: &'a [u8], budget: &mut ZipReadBudget) -> Option<(&'a str, String, String)> {
+    let Some(raw) = zip_entry_with_budget(zip, "content.xml", budget) else { return None; };
+    let kind = odf_kind(zip, budget);
     if kind.len() > 0usize && kind != "odp" { return None; }
     let xml = String::from_utf8_lossy(&raw[..]).to_string();
     let breaks = slide_breaks(&xml);
@@ -218,9 +234,9 @@ fn odp_shape(zip: &[u8]) -> Option<(&str, String, String)> {
     Some(("odp", kept.join("\n").to_string(), format!("{} slide(s) in content.xml", breaks.len())))
 }
 
-fn odt_shape(zip: &[u8]) -> Option<(&str, String, String)> {
-    let Some(raw) = zip_entry(zip, "content.xml") else { return None; };
-    if odf_kind(zip) != "" && odf_kind(zip) != "odt" { return None; }
+fn odt_shape<'a>(zip: &'a [u8], budget: &mut ZipReadBudget) -> Option<(&'a str, String, String)> {
+    let Some(raw) = zip_entry_with_budget(zip, "content.xml", budget) else { return None; };
+    if odf_kind(zip, budget) != "" && odf_kind(zip, budget) != "odt" { return None; }
     let xml = String::from_utf8_lossy(&raw[..]).to_string();
     let paragraphs = texts_inside(&xml, "text:p");
     if paragraphs.len() == 0usize { return None; }
@@ -234,9 +250,9 @@ fn odt_shape(zip: &[u8]) -> Option<(&str, String, String)> {
     Some(("odt", kept.join("\n").to_string(), format!("{} paragraph(s) in content.xml", paragraphs.len())))
 }
 
-fn ods_shape(zip: &[u8]) -> Option<(&str, String, String)> {
-    let Some(raw) = zip_entry(zip, "content.xml") else { return None; };
-    if odf_kind(zip) != "" && odf_kind(zip) != "ods" { return None; }
+fn ods_shape<'a>(zip: &'a [u8], budget: &mut ZipReadBudget) -> Option<(&'a str, String, String)> {
+    let Some(raw) = zip_entry_with_budget(zip, "content.xml", budget) else { return None; };
+    if odf_kind(zip, budget) != "" && odf_kind(zip, budget) != "ods" { return None; }
     let xml = String::from_utf8_lossy(&raw[..]).to_string();
     if !xml.contains("<table:row") { return None; }
     let rows = row_breaks(&xml);
@@ -284,7 +300,7 @@ fn row_breaks(xml: &str) -> Vec<usize> {
     found
 }
 
-fn epub_shape(zip: &[u8]) -> Option<(&str, String, String)> {
+fn epub_shape<'a>(zip: &'a [u8], budget: &mut ZipReadBudget) -> Option<(&'a str, String, String)> {
     let names = zip_names(zip);
     let chapters = names.iter().filter(|name| name.ends_with(".xhtml") || name.ends_with(".htm") || name.ends_with(".html")).count();
     if chapters == 0usize { return None; }
@@ -295,7 +311,7 @@ fn epub_shape(zip: &[u8]) -> Option<(&str, String, String)> {
         let name = &names[at];
         if !(name.ends_with(".xhtml") || name.ends_with(".htm") || name.ends_with(".html")) { continue; }
         shown = shown + 1;
-        let Some(raw) = zip_entry(zip, &name) else { continue; };
+        let Some(raw) = zip_entry_with_budget(zip, &name, budget) else { continue; };
         let xml = String::from_utf8_lossy(&raw[..]).to_string();
         let title = texts_inside(&xml, "title");
         let heading = if title.len() > 0usize { cut_line(&title[0], LINE_CHAR_CAP) } else { name.to_string() };
