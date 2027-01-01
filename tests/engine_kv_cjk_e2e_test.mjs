@@ -12,10 +12,11 @@
    a Cyrillic PDF read through /api/extract, and no llama-server left alive after
    Stop -> Load -> Exit.
 
-   Usage:  node tests/engine_kv_cjk_e2e_test.mjs --model=PATH [--keep]
-     --model=PATH  the tiny GGUF to run (or UNSTRATA_SMALL_MODEL); without one the script skips.
-     --keep        leave the isolated instance and its folder for inspection.
-   Exit 0 = every check passed (or skipped). */
+   Usage:  node tests/engine_kv_cjk_e2e_test.mjs --model=PATH [--keep] [--allow-skip]
+     --model=PATH  the tiny GGUF to run (or UNSTRATA_SMALL_MODEL)
+     --keep        leave the isolated instance and its folder for inspection
+     --allow-skip  permit prerequisite or conditional skips; otherwise they are failures
+   Exit 0 = every check passed; skipped checks require --allow-skip. */
 
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -28,6 +29,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = process.env.UNSTRATA_QA_REPO ? path.resolve(process.env.UNSTRATA_QA_REPO) : path.resolve(HERE, '..');
 const ARG_MODEL = process.argv.find((a) => a.startsWith('--model='));
 const KEEP = process.argv.includes('--keep');
+const ALLOW_SKIP = process.argv.includes('--allow-skip');
 const MODEL = ARG_MODEL ? ARG_MODEL.slice('--model='.length) : (process.env.UNSTRATA_SMALL_MODEL || '');
 const EXE = path.join(REPO, 'src-tauri', 'target', 'release', 'unstrata_v2.exe');
 const EXE_FALLBACK = path.join(REPO, 'Release', 'unstrata.exe');
@@ -192,16 +194,16 @@ const CJK_RE = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/;
 async function main() {
   if (!fs.existsSync(EXE) && !fs.existsSync(EXE_FALLBACK)) {
     console.log('SKIP  no built exe found; run cargo build --release first.');
-    return 0;
+    return ALLOW_SKIP ? 0 : 1;
   }
   if (!MODEL || !fs.existsSync(MODEL)) {
     console.log('SKIP  no tiny model given. Pass --model=<path to a small .gguf>.');
-    return 0;
+    return ALLOW_SKIP ? 0 : 1;
   }
   const engineSrc = path.join(REPO, 'Release', 'engine');
   if (!fs.existsSync(path.join(engineSrc, 'upstream-cuda', 'llama-server.exe'))) {
     console.log('SKIP  the engine channel is not on disk.');
-    return 0;
+    return ALLOW_SKIP ? 0 : 1;
   }
 
   const TAG = `w3kv-${Date.now()}`;
@@ -524,7 +526,7 @@ async function main() {
   const passed = results.filter((r) => r.ok === true);
   const skipped = results.filter((r) => r.ok === null);
   console.log(`\n${passed.length}/${passed.length + failed.length} checks passed, ${skipped.length} skipped.`);
-  return failed.length ? 1 : 0;
+  return failed.length || (skipped.length && !ALLOW_SKIP) ? 1 : 0;
 }
 
 main().then((code) => process.exit(code)).catch((err) => {

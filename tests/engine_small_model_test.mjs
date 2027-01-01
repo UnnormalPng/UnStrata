@@ -3,12 +3,13 @@
    health, props, a non-streaming turn, a streaming turn with timings, an API-key refusal, a tools
    round and a reasoning_effort ask. Every assertion reads the engine's own answer - nothing here
    mocks a byte. The model is the tester's: pass --model=<path to a small .gguf> (or set
-   UNSTRATA_SMALL_MODEL). Without a model the script skips with exit 0, so it never breaks a machine
-   that holds no weights.
+   UNSTRATA_SMALL_MODEL). Without a model the script skips unless --allow-skip is supplied;
+   skipped prerequisites are failures by default.
 
-   Usage:  node tests/engine_small_model_test.mjs [--model=PATH] [--port=NNNN] [--keep]
+   Usage:  node tests/engine_small_model_test.mjs [--model=PATH] [--port=NNNN] [--keep] [--allow-skip]
      --keep    leave the server running for manual inspection (printed on exit)
-   Exit 0 = every check passed (or skipped). */
+     --allow-skip  permit prerequisite skips; otherwise they are failures
+   Exit 0 = every check passed; skipped prerequisites require --allow-skip. */
 
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -22,6 +23,7 @@ const REPO = process.env.UNSTRATA_QA_REPO ? path.resolve(process.env.UNSTRATA_QA
 const ARG_MODEL = process.argv.find((a) => a.startsWith('--model='));
 const ARG_PORT = process.argv.find((a) => a.startsWith('--port='));
 const KEEP = process.argv.includes('--keep');
+const ALLOW_SKIP = process.argv.includes('--allow-skip');
 const MODEL = ARG_MODEL ? ARG_MODEL.slice('--model='.length) : (process.env.UNSTRATA_SMALL_MODEL || '');
 const PORT = ARG_PORT ? Number(ARG_PORT.slice('--port='.length)) : 8090;
 const API_KEY = `qa-key-${process.pid}`;
@@ -63,15 +65,15 @@ async function waitForHealth(port, timeoutMs) {
 async function main() {
   if (!fs.existsSync(SERVER)) {
     console.log(`SKIP  the engine binary is not on disk: ${SERVER}`);
-    return 0;
+    return ALLOW_SKIP ? 0 : 1;
   }
   if (!MODEL || !fs.existsSync(MODEL)) {
     console.log(`SKIP  no small model given. Pass --model=<path to a small .gguf> or set UNSTRATA_SMALL_MODEL.`);
-    return 0;
+    return ALLOW_SKIP ? 0 : 1;
   }
   if (!(await portFree(PORT))) {
     console.log(`SKIP  port ${PORT} is taken; pass --port=NNNN to pick another.`);
-    return 0;
+    return ALLOW_SKIP ? 0 : 1;
   }
 
   const keyFile = path.join(os.tmpdir(), `unstrata-qa-engine-${process.pid}.key`);
