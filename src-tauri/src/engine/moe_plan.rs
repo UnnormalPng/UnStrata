@@ -706,7 +706,8 @@ pub fn gguf_facts(path: &Path) -> Option<MoEFacts> {
     let mut file = std::fs::File::open(&path).ok()?;
     let file_len = file.metadata().ok()?.len();
     let mut magic = [0u8; 4];
-    if file.read(&mut magic).ok()? != 4 || magic != *b"GGUF" {
+    file.read_exact(&mut magic).ok()?;
+    if magic != *b"GGUF" {
         return None;
     }
     // v3 only: v1 and v2 count tensors and keys in 32-bit fields, and reading those with this walk would

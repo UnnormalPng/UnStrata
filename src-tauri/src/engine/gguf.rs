@@ -69,7 +69,8 @@ pub fn gguf_meta_from_bytes(bytes: &[u8]) -> Option<KvShape> {
 /// widths, and that is exactly where a metadata read goes wrong quietly.
 pub fn gguf_meta_walk<R: std::io::Read + std::io::Seek>(mut file: &mut R, file_len: u64) -> Option<KvShape> {
     let mut magic = [0u8; 4];
-    if file.read(&mut magic).ok()? != 4 || magic != *b"GGUF" {
+    gguf_fill(&mut file, &mut magic)?;
+    if magic != *b"GGUF" {
         return None;
     }
     // GGUF v1 and v2 count tensors and keys in 32-bit fields; this reader walks v3 only, the one
@@ -691,7 +692,6 @@ pub fn scan_model(path: &Path) -> Option<ModelScan> {
 }
 
 fn scan_model_parts(path: &Path, parts: &[PathBuf]) -> Option<ModelScan> {
-    use std::io::Read;
     let mut scan = ModelScan::default();
     scan.shards_declared = path
         .file_name()
@@ -707,7 +707,8 @@ fn scan_model_parts(path: &Path, parts: &[PathBuf]) -> Option<ModelScan> {
         let file_len = file.metadata().ok()?.len();
         scan.total_bytes = scan.total_bytes.checked_add(file_len)?;
         let mut magic = [0u8; 4];
-        if file.read(&mut magic).ok()? != 4 || magic != *b"GGUF" {
+        gguf_fill(&mut file, &mut magic)?;
+        if magic != *b"GGUF" {
             return None;
         }
         if gguf_u32(&mut file)? != 3 {
@@ -732,9 +733,7 @@ fn scan_model_parts(path: &Path, parts: &[PathBuf]) -> Option<ModelScan> {
             }
             if (kind == 4 || kind == 5) && key.ends_with(".full_attention_interval") {
                 let mut b = [0u8; 4];
-                if file.read(&mut b).ok()? != 4 {
-                    return None;
-                }
+                gguf_fill(&mut file, &mut b)?;
                 scan.full_attention_interval = u32::from_le_bytes(b) as u64;
                 continue;
             }
@@ -1395,5 +1394,62 @@ pub fn model_profile(path: &Path) -> Option<ModelProfile> {
     match scan_model(path) {
         Some(scan) => Some(model_profile_from_scan(scan, &stem)),
         None => Some(model_profile_from_stem(&stem)),
+    }
+}
+
+#[cfg(test)]
+mod short_read_tests {
+    use super::*;
+    use std::io::{Read, Seek, SeekFrom};
+
+    struct ShortReader {
+        inner: std::io::Cursor<Vec<u8>>,
+    }
+
+    impl Read for ShortReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let amount = buf.len().min(1);
+            self.inner.read(&mut buf[..amount])
+        }
+    }
+
+    impl Seek for ShortReader {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    fn key(out: &mut Vec<u8>, name: &str) {
+        out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+    }
+
+    fn fixture() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&3u64.to_le_bytes());
+        key(&mut out, "general.architecture");
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&4u64.to_le_bytes());
+        out.extend_from_slice(b"test");
+        key(&mut out, "test.block_count");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        key(&mut out, "test.attention.key_length");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn short_reads_are_retried_for_the_magic_and_fields() {
+        let bytes = fixture();
+        let mut reader = ShortReader { inner: std::io::Cursor::new(bytes.clone()) };
+        let shape = gguf_meta_walk(&mut reader, bytes.len() as u64).expect("short reads must be completed");
+        assert_eq!(shape.arch, "test");
+        assert_eq!(shape.layers, 2);
+        assert_eq!(shape.head_width(), 8);
     }
 }
