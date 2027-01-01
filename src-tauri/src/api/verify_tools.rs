@@ -1373,6 +1373,27 @@ fn describe(value: &Value, depth: usize) -> Value {
 
 // --------------------------------------------------------------------------------------- sys_probe
 
+fn resolve_probe_disk(state: &AppState, raw: &str) -> Option<PathBuf> {
+    let model_root = state.exe_dir.join("models");
+    for root in [&state.exe_dir, &state.data_dir, &model_root] {
+        let gate = crate::path_gate::PathGate::new(root, crate::path_gate::Scope::Data)
+            .with_data_dir(&state.data_dir);
+        if let Ok(path) = gate.resolve_with(raw, crate::path_gate::AccessMode::List, false) {
+            return Some(path);
+        }
+    }
+    if Path::new(raw).is_absolute() {
+        // The old probe accepted an absolute disk chosen by the operator. Keep that read-only
+        // census contract for an external drive, while rejecting device paths and reparse escapes.
+        let gate = crate::path_gate::PathGate::new(&state.exe_dir, crate::path_gate::Scope::Attachment)
+            .with_data_dir(&state.data_dir);
+        if let Ok(path) = gate.resolve_with(raw, crate::path_gate::AccessMode::List, false) {
+            return Some(path);
+        }
+    }
+    None
+}
+
 /// POST /api/tools/sys_probe {"ports"?, "names"?, "disks"?}. Read-only: the kernel's own census is
 /// read with `CreateToolhelp32Snapshot` and `GetExtendedTcpTable`, and RAM, commit limit and disk
 /// free come from `GlobalMemoryStatusEx` and `GetDiskFreeSpaceExW`. Nothing is spawned, nothing is
@@ -1431,18 +1452,8 @@ pub(crate) fn sys_probe(state: &AppState, body: &[u8]) -> (Value, StatusCode) {
                 let Some(raw) = row.as_str() else {
                     return (serde_json::json!({ "status": "error", "reason": "every disk path must be text" }), StatusCode::BAD_REQUEST);
                 };
-                let model_root = state.exe_dir.join("models");
-                let mut resolved = None;
-                for root in [&state.exe_dir, &state.data_dir, &model_root] {
-                    let gate = crate::path_gate::PathGate::new(root, crate::path_gate::Scope::Data)
-                        .with_data_dir(&state.data_dir);
-                    if let Ok(path) = gate.resolve_with(raw, crate::path_gate::AccessMode::List, false) {
-                        resolved = Some(path);
-                        break;
-                    }
-                }
-                let Some(path) = resolved else {
-                    return (serde_json::json!({ "status": "error", "reason": format!("disk path {raw:?} is outside the app and data folders") }), StatusCode::BAD_REQUEST);
+                let Some(path) = resolve_probe_disk(state, raw) else {
+                    return (serde_json::json!({ "status": "error", "reason": format!("disk path {raw:?} was refused by the probe path policy") }), StatusCode::BAD_REQUEST);
                 };
                 found.push(path);
             }
@@ -2081,6 +2092,24 @@ mod sys_probe_guard_tests {
         assert_eq!(status, StatusCode::BAD_REQUEST, "an empty filter would match every process");
         let (_value, status) = sys_probe(&state, br#"{"disks":[".."]}"#);
         assert_eq!(status, StatusCode::BAD_REQUEST, "a parent path cannot escape the probe roots");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn absolute_external_disk_is_preserved_without_allowing_relative_escape() {
+        let root = std::env::temp_dir().join(format!("unstrata-sys-probe-external-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe = root.join("exe");
+        let data = root.join("data");
+        let external = root.join("external-models");
+        std::fs::create_dir_all(&exe).expect("probe root");
+        std::fs::create_dir_all(&data).expect("data root");
+        std::fs::create_dir_all(&external).expect("external disk");
+        let state = AppState::new(exe, data);
+        let raw = external.to_string_lossy().to_string();
+        let resolved = resolve_probe_disk(&state, &raw).expect("an operator-selected external disk remains readable");
+        assert_eq!(resolved, external.canonicalize().expect("external canonical path"));
+        assert!(resolve_probe_disk(&state, "..").is_none(), "a relative parent still cannot escape");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
