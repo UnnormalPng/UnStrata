@@ -28,9 +28,9 @@ pub const DOWNLOAD_LOG: &str = "download_runtime.log";
 /// answers a new validator), so equality deliberately ignores it. It is stored so a later resume can
 /// compare the server's fresh validator against the one the fragment was started under: a mismatch
 /// means the repository re-pushed this file, and the fragment resets cleanly from byte 0 BEFORE any
-/// byte is appended. Weak (`W/`) and quoted spellings are compared as opaque strings, exactly as
-/// RFC 9110 requires for validators; a missing validator is handled cleanly - nothing stored,
-/// nothing compared.
+/// byte is appended. Weak (`W/`) validators are not sufficient to authorize a resume without a
+/// repository SHA-256; a pinned SHA instead relies on the final whole-fragment hash. A missing
+/// validator is handled cleanly - nothing stored, nothing compared.
 #[derive(Debug, Clone, Default)]
 pub struct PartSidecar {
     pub repo: String,
@@ -293,6 +293,18 @@ pub fn resume_plan(part_len: u64, have: Option<&PartSidecar>, want: &PartSidecar
     }
 }
 
+fn strong_etag(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty() && !value.starts_with("W/") && !value.starts_with("w/")
+}
+
+fn resume_reuse_allowed(have: Option<&PartSidecar>, want: &PartSidecar) -> bool {
+    // A pinned repository SHA is the stronger integrity boundary: the completion gate hashes the
+    // complete fragment, so a weak or missing HTTP validator cannot silently land bad bytes.
+    // Without that SHA, only a strong matching validator may authorize an append.
+    !want.sha256.is_empty() || have.is_some_and(|sc| strong_etag(&sc.etag))
+}
+
 /// What a Range answer means for the fragment. `Append` is the only continuation. `Restart` is the
 /// server IGNORING a Range ask (offset above zero) and answering it with the whole body (a 200):
 /// the fragment is truncated to zero and THAT 200 body is streamed directly from byte 0 - never
@@ -417,7 +429,12 @@ pub async fn stream_resume(
     }
     let part_len = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
     let have = sidecar_read(meta);
-    let (start, reuse) = resume_plan(part_len, have.as_ref(), want);
+    let (mut start, mut reuse) = resume_plan(part_len, have.as_ref(), want);
+    if reuse && !resume_reuse_allowed(have.as_ref(), want) {
+        start = 0;
+        reuse = false;
+    }
+    let stored_etag = have.as_ref().map(|h| h.etag.clone()).unwrap_or_default();
     let mut out = if reuse && start > 0 {
         std::fs::OpenOptions::new().append(true).open(part)
             .map_err(|e| format!("the fragment could not be opened for append: {e}"))?
@@ -429,7 +446,7 @@ pub async fn stream_resume(
     };
     let mut offset = start;
     // The validator the fragment was started under: stored in the sidecar, empty when none is known.
-    let mut etag_stored = have.as_ref().map(|h| h.etag.clone()).unwrap_or_default();
+    let mut etag_stored = stored_etag;
     // A server that changes its validator on every answer is refused after one reset, never looped.
     let mut etag_resets = 0u32;
     // The in-stream ceiling: the repository's named size when it has one, the generous fallback
@@ -440,37 +457,41 @@ pub async fn stream_resume(
         let mut req = client.get(url).header(reqwest::header::ACCEPT_ENCODING, "identity");
         if offset > 0 {
             req = req.header("Range", format!("bytes={offset}-"));
+            if want.sha256.is_empty() && strong_etag(&etag_stored) {
+                req = req.header(reqwest::header::IF_RANGE, etag_stored.clone());
+            }
         }
         let response = req.send().await.map_err(|e| format!("the repository could not be reached: {e}"))?;
         let status = response.status().as_u16();
         let resp_etag = response
             .headers()
-            .get(reqwest::header::ETAG)
+            .get("x-linked-etag")
+            .or_else(|| response.headers().get(reqwest::header::ETAG))
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        // The validator gate, BEFORE a single 206 byte is appended: a fragment resumed under one
-        // ETag never continues onto an answer that carries another. A mismatch resets the fragment
-        // cleanly from byte 0 - the old tail is dropped, not glued onto a different file - and the
-        // sidecar is overwritten with the new validator. The gate stands down at offset zero: no
-        // Range ask went out there, so the answer is a fresh stream of the whole file and its
-        // validator says nothing about a fragment that is starting from scratch. A CDN that
-        // alternates validators between nodes would otherwise reset once and then be refused for
-        // ever - an unrecoverable loop - even though every reset streamed cleanly from byte 0.
-        if status == 206 && offset > 0 && !etag_stored.is_empty() {
-            if let Some(fresh) = &resp_etag {
-                if fresh != &etag_stored {
-                    if etag_resets >= 1 {
-                        return Err("the repository changed the weight file between attempts; the fetch is stopped".to_string());
-                    }
-                    etag_resets += 1;
-                    drop(out);
-                    let _ = std::fs::remove_file(part);
-                    out = std::fs::File::create(part).map_err(|e| format!("the fragment could not be recreated: {e}"))?;
-                    offset = 0;
-                    etag_stored = fresh.clone();
-                    let _ = sidecar_write(meta, &PartSidecar { etag: fresh.clone(), ..want.clone() });
-                    continue;
+        // A weak or missing validator is never used to authorize an append when the repository
+        // has no SHA-256. With a pinned SHA, the final hash is the integrity boundary; only a
+        // strong, different validator triggers the existing clean reset. HF's X-Linked-Etag is
+        // preferred because it identifies the repository blob rather than a CDN representation.
+        if status == 206 && offset > 0 {
+            let fresh_strong = resp_etag.as_deref().map(strong_etag).unwrap_or(false);
+            let mismatch = if want.sha256.is_empty() {
+                !fresh_strong || resp_etag.as_deref() != Some(etag_stored.as_str())
+            } else {
+                !etag_stored.is_empty() && fresh_strong && resp_etag.as_deref() != Some(etag_stored.as_str())
+            };
+            if mismatch {
+                if etag_resets >= 1 {
+                    return Err("the repository changed the weight file between attempts; the fetch is stopped".to_string());
                 }
+                etag_resets += 1;
+                drop(out);
+                let _ = std::fs::remove_file(part);
+                out = std::fs::File::create(part).map_err(|e| format!("the fragment could not be recreated: {e}"))?;
+                offset = 0;
+                etag_stored = resp_etag.clone().unwrap_or_default();
+                let _ = sidecar_write(meta, &PartSidecar { etag: etag_stored.clone(), ..want.clone() });
+                continue;
             }
         }
         // A freshly observed validator is recorded in the sidecar for later resumes, when none is
@@ -1101,6 +1122,26 @@ mod tests {
         // The validator is not provenance: a sidecar that merely learned its ETag still resumes.
         let learned = PartSidecar { etag: String::from("\"v1\""), ..want.clone() };
         assert_eq!(resume_plan(4096, Some(&learned), &want), (4096, true));
+    }
+
+    #[test]
+    fn weak_validators_only_resume_without_a_pinned_sha_when_they_are_strong() {
+        let want = PartSidecar {
+            repo: String::from("org/name"),
+            file: String::from("w.gguf"),
+            revision: String::from("sha"),
+            expected_size: 123,
+            sha256: String::new(),
+            etag: String::new(),
+        };
+        let weak = PartSidecar { etag: String::from("W/\"etag-1\""), ..want.clone() };
+        let strong = PartSidecar { etag: String::from("\"etag-1\""), ..want.clone() };
+        assert!(!strong_etag(&weak.etag));
+        assert!(strong_etag(&strong.etag));
+        assert!(!resume_reuse_allowed(Some(&weak), &want));
+        assert!(resume_reuse_allowed(Some(&strong), &want));
+        let pinned = PartSidecar { sha256: String::from("abc"), ..want.clone() };
+        assert!(resume_reuse_allowed(Some(&weak), &pinned), "the final SHA-256 gate covers a pinned download");
     }
 
     /// The sidecar round-trips through the file the fragment sits beside, the stored validator
