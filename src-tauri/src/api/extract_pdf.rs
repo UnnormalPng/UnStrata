@@ -118,15 +118,23 @@ fn cap_lines(lines: &[String]) -> Vec<String> {
     kept
 }
 
-/// A stream body is wrapped in newlines by most writers; the inflate needs the bytes themselves, so
-/// one wrapping newline at each edge is removed before it is decoded (a leading byte would otherwise
-/// be read as part of the header). Only newlines are cut: a payload byte that happens to be small must
-/// survive, which an all-whitespace trim would have destroyed.
+/// A stream body is wrapped in an EOL by most writers; the inflate needs the bytes themselves, so
+/// one wrapping LF, CR or CRLF at each edge is removed before it is decoded. Only the line ending is
+/// cut: a payload byte that happens to be small must survive, which an all-whitespace trim would have
+/// destroyed.
 fn unwrap_stream(data: &[u8]) -> &[u8] {
     let mut head = 0usize;
-    if head < data.len() && data[head] == 10u8 { head += 1; }
+    if data.starts_with(b"\r\n") {
+        head = 2;
+    } else if data.starts_with(b"\n") || data.starts_with(b"\r") {
+        head = 1;
+    }
     let mut tail = data.len();
-    if tail > head && data[tail - 1] == 10u8 { tail -= 1; }
+    if tail >= head + 2 && data[tail - 2..tail] == *b"\r\n" {
+        tail -= 2;
+    } else if tail > head && (data[tail - 1] == 10u8 || data[tail - 1] == 13u8) {
+        tail -= 1;
+    }
     &data[head..tail]
 }
 
@@ -540,5 +548,19 @@ mod guards {
         let (_kind, body, _note) = read_pdf(&page);
         assert_eq!(body.matches("First").count(), 1, "the first page text is not duplicated");
         assert_eq!(body.matches("Second").count(), 1, "the second page text is not duplicated");
+    }
+
+    #[test]
+    fn crlf_wrapped_flate_stream_is_inflated() {
+        use std::io::Write;
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"BT\n(CRLF words) Tj\nET").expect("deflate the text block");
+        let payload = encoder.finish().expect("the deflate stream must close");
+        let mut page = Vec::new();
+        page.extend_from_slice(b"%PDF-1.4\n1 0 obj\n<< /Filter/FlateDecode >>\r\nstream\r\n");
+        page.extend_from_slice(&payload);
+        page.extend_from_slice(b"\r\nendstream\nendobj\n%%EOF");
+        let (_kind, body, _note) = read_pdf(&page);
+        assert!(body.contains("CRLF words"), "CRLF wrapping must not hide compressed page text");
     }
 }
