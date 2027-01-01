@@ -1275,6 +1275,27 @@
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn structured_assistant_rows_are_not_broken_empty() {
+        let (state, dir) = temp_state("structured-rows");
+        let body = serde_json::json!({
+            "id": "chat-structured",
+            "title": "Structured rows",
+            "messages": [
+                { "role": "user", "content": "look at this" },
+                { "role": "assistant", "content": [{ "type": "text", "text": "structured answer" }] },
+                { "role": "assistant", "content": "", "reasoning_content": "structured thought" }
+            ]
+        });
+        let Reply::Json(value, _) = save_session(body, &state) else { panic!("the save answers with a body") };
+        assert_eq!(value["droppedBroken"], 0, "supported structured rows are not empty failures");
+        assert_eq!(value["messages"], 3, "content parts and reasoning_content survive");
+        let session = read_session(&state, "chat-structured").expect("the saved session reads").expect("the session exists");
+        assert_eq!(session["messages"][1]["content"][0]["text"].as_str(), Some("structured answer"));
+        assert_eq!(session["messages"][2]["reasoning_content"].as_str(), Some("structured thought"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Fix 7 (2026-11-24): `now_iso` answered a bare epoch-millisecond count while its name, the fields
     /// it writes and every reader on the screen said ISO-8601 - `Date.parse("1764000000000")` is NaN, so
     /// the rail's relative clock read zero for every host row. The calendar walk is std-only, so it is

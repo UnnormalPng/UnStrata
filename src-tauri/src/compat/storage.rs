@@ -1636,7 +1636,13 @@ fn is_broken_empty_row(row: &Value) -> bool {
     if !row["content"].as_str().unwrap_or("").trim().is_empty() {
         return false;
     }
-    if row.get("reasoning").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false) {
+    if row["content"].as_array().map(|parts| !parts.is_empty()).unwrap_or(false) {
+        return false;
+    }
+    if ["reasoning", "reasoning_content"]
+        .iter()
+        .any(|key| row.get(*key).and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false))
+    {
         return false;
     }
     // Any error marker at all - a string, a flag, an object - means the row is a failure the UI
