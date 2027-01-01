@@ -248,6 +248,25 @@ pub(crate) fn sanitize_for_prompt(text: &str) -> String {
     let needle = wrapper_end.as_bytes();
     let mut at = 0usize;
     while at < raw.len() {
+        // These are host-owned prompt envelopes too. Defang their markers in untrusted text before
+        // the host adds its own wrapper, so a document cannot close or open a block early.
+        let mut defanged = false;
+        for (marker, replacement) in [
+            (b"[/attached]".as_slice(), b"[ /attached]".as_slice()),
+            (b"[attached".as_slice(), b"[ attached".as_slice()),
+            (b"[/document]".as_slice(), b"[ /document]".as_slice()),
+            (b"[document:".as_slice(), b"[ document:".as_slice()),
+        ] {
+            if at + marker.len() <= low.len() && &low[at..at + marker.len()] == marker {
+                out.extend_from_slice(replacement);
+                at += marker.len();
+                defanged = true;
+                break;
+            }
+        }
+        if defanged {
+            continue;
+        }
         if at + needle.len() <= low.len() && &low[at..at + needle.len()] == needle {
             out.extend("< /external_web_content".as_bytes());
             at += needle.len();
