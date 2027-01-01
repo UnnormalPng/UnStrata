@@ -411,11 +411,42 @@ pub(crate) fn tools_inline_preview(text: &str) -> String {
     format!("{head}\n...[the full output is in the spool file this answer names; {0} characters were not shown inline]...\n{tail}", chars.len() - TOOLS_INLINE_PREVIEW_CHARS)
 }
 
+static LIVE_TOOL_FILES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn live_tool_file(path: &Path) -> bool {
+    let files = LIVE_TOOL_FILES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    files.iter().any(|held| held == path)
+}
+
+/// Keep a capture or spool fragment out of the age-based sweep while its writer is alive. The lock
+/// is held only for the small registry operation, never for file I/O.
+struct LiveToolFile {
+    path: PathBuf,
+}
+
+impl LiveToolFile {
+    fn new(path: &Path) -> Self {
+        let mut files = LIVE_TOOL_FILES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !files.iter().any(|held| held == path) {
+            files.push(path.to_path_buf());
+        }
+        Self { path: path.to_path_buf() }
+    }
+}
+
+impl Drop for LiveToolFile {
+    fn drop(&mut self) {
+        let mut files = LIVE_TOOL_FILES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        files.retain(|held| held != &self.path);
+    }
+}
+
 /// Where a stream too large for the answer went. The file lives under `data/temp` with the rest of this
 /// host's scratch and is swept by the same pass that sweeps the capture files.
 pub(crate) fn spool_tool_output(tmp: &Path, nonce: u128, stream: &str, text: &str) -> Option<std::path::PathBuf> {
     let name = format!("tool-spool-{nonce}-{stream}");
     let (path, mut file) = crate::compat::create_unique_temp_file(tmp, &name).ok()?;
+    let _live = LiveToolFile::new(&path);
     let result = std::io::Write::write_all(&mut file, text.as_bytes()).and_then(|_| file.sync_all());
     drop(file);
     if result.is_err() {
@@ -1958,6 +1989,9 @@ pub(crate) fn sweep_tool_files(dir: &Path) {
         if !capture && !spool {
             continue;
         }
+        if stamped && live_tool_file(&entry.path()) {
+            continue;
+        }
         if let Ok(meta) = entry.metadata() {
             if let Ok(modified) = meta.modified() {
                 if modified < cutoff {
@@ -2432,17 +2466,19 @@ pub(crate) async fn tools_execute(state: &Arc<AppState>, body: &[u8]) -> (Value,
         .duration_since(std::time::UNIX_EPOCH)
         .map(|span| span.as_nanos())
         .unwrap_or(0);
-    let (out_path, out_file) = match crate::compat::create_unique_temp_file(&tmp, "tool") {
+    let (out_path, out_file) = match crate::compat::create_unique_temp_file(&tmp, "tool-capture") {
         Ok(pair) => pair,
         Err(err) => return answer(-1, "error", &format!("the stdout capture file could not be created: {err}"), StatusCode::BAD_REQUEST),
     };
-    let (err_path, err_file) = match crate::compat::create_unique_temp_file(&tmp, "tool") {
+    let (err_path, err_file) = match crate::compat::create_unique_temp_file(&tmp, "tool-capture") {
         Ok(pair) => pair,
         Err(err) => {
             let _ = std::fs::remove_file(&out_path);
             return answer(-1, "error", &format!("the stderr capture file could not be created: {err}"), StatusCode::BAD_REQUEST);
         }
     };
+    let out_guard = LiveToolFile::new(&out_path);
+    let err_guard = LiveToolFile::new(&err_path);
     // Each spawn attempt gets its own handle to the same uniquely created capture. Retries never
     // truncate a path that another process could have replaced.
     let open_capture = |file: &std::fs::File| file.try_clone();
@@ -2596,6 +2632,8 @@ pub(crate) async fn tools_execute(state: &Arc<AppState>, body: &[u8]) -> (Value,
             }
             remove_tool_file(&out_path).await;
             remove_tool_file(&err_path).await;
+            drop(out_guard);
+            drop(err_guard);
         });
         return (
             serde_json::json!({
@@ -2703,6 +2741,8 @@ pub(crate) async fn tools_execute(state: &Arc<AppState>, body: &[u8]) -> (Value,
             }
             remove_tool_file(&out_path).await;
             remove_tool_file(&err_path).await;
+            drop(out_guard);
+            drop(err_guard);
         });
         return (
             serde_json::json!({
@@ -7538,6 +7578,26 @@ mod spool_guard_tests {
         let path = spool_tool_output(&root, 42, "stdout", "captured text").expect("spool file");
         assert!(path.file_name().unwrap().to_string_lossy().ends_with(".txt"), "the public spool name stays text: {}", path.display());
         assert_eq!(std::fs::read_to_string(&path).expect("spool bytes"), "captured text");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn age_sweep_preserves_a_live_stamped_capture_and_cleans_it_after_release() {
+        let root = std::env::temp_dir().join(format!("unstrata-live-capture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("capture root");
+        let path = root.join(format!("tool-capture.tmp.{}.1.1", std::process::id()));
+        let file = std::fs::File::create(&path).expect("capture");
+        file.set_times(std::fs::FileTimes::new().set_modified(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(121)
+        )).expect("old capture timestamp");
+        drop(file);
+        let guard = LiveToolFile::new(&path);
+        sweep_tool_files(&root);
+        assert!(path.exists(), "a live capture is never age-swept");
+        drop(guard);
+        sweep_tool_files(&root);
+        assert!(!path.exists(), "the same fragment is cleaned after its writer is released");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
