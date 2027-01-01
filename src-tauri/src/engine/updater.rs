@@ -1448,10 +1448,19 @@ pub(crate) fn pick_release(releases: &[Value], channel: &str) -> Option<(Value, 
 /// known. The `.part` file is removed on any error; on success it is renamed to the asset name and
 /// that path is returned.
 pub(crate) fn download_asset(channel: &str, asset: &Asset, dest_dir: &Path, expected_sha256: Option<&str>) -> Result<std::path::PathBuf, String> {
-    let part = dest_dir.join(format!("{}.part", asset.name));
+    if asset.name.contains('/') || asset.name.contains('\\') || !crate::download::download_file_name_ok(&asset.name) {
+        return Err(format!("refusing unsafe release asset name: {}", asset.name));
+    }
     let final_path = dest_dir.join(&asset.name);
-    match download_asset_inner(channel, asset, &part, expected_sha256) {
+    crate::download::prepare_download_target(dest_dir, &final_path, true)?;
+    let (part, file) = crate::compat::create_unique_temp_file(dest_dir, &format!("{}.part", asset.name))
+        .map_err(|e| format!("cannot create a unique download fragment for {}: {e}", asset.name))?;
+    match download_asset_inner(channel, asset, &part, expected_sha256, file) {
         Ok(()) => {
+            if let Err(e) = crate::download::prepare_download_target(dest_dir, &final_path, true) {
+                let _ = std::fs::remove_file(&part);
+                return Err(e);
+            }
             let _ = std::fs::remove_file(&final_path);
             std::fs::rename(&part, &final_path).map_err(|e| {
                 let _ = std::fs::remove_file(&part);
@@ -1466,7 +1475,7 @@ pub(crate) fn download_asset(channel: &str, asset: &Asset, dest_dir: &Path, expe
     }
 }
 
-fn download_asset_inner(channel: &str, asset: &Asset, part: &Path, expected_sha256: Option<&str>) -> Result<(), String> {
+fn download_asset_inner(channel: &str, asset: &Asset, part: &Path, expected_sha256: Option<&str>, mut file: std::fs::File) -> Result<(), String> {
     let expected = expected_sha256
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -1485,7 +1494,6 @@ fn download_asset_inner(channel: &str, asset: &Asset, part: &Path, expected_sha2
     let ceiling = if asset.size > 0 { Some(asset.size) } else { resp.content_length() };
     let total = ceiling.unwrap_or(0);
     note_install_progress(channel, "downloading", &asset.name, 0, total);
-    let mut file = std::fs::File::create(part).map_err(|e| format!("cannot create {}: {e}", part.display()))?;
     let mut hasher = Sha256Stream::new();
     let mut received: u64 = 0;
     let mut buf = [0u8; 65536];
@@ -2271,5 +2279,31 @@ mod tests {
         assert_eq!(assets[0].url, "https://x/1");
         // The cuda version is parsed from the name.
         assert_eq!(cuda_version_of(&assets[0].name), Some("12.4".into()));
+    }
+}
+
+#[cfg(test)]
+mod asset_name_guard_tests {
+    use super::*;
+
+    #[test]
+    fn release_asset_names_cannot_escape_the_download_folder() {
+        let root = std::env::temp_dir().join(format!("unstrata-asset-name-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("download root");
+        let escaped_name = format!("../escape-{}.zip", std::process::id());
+        let escaped = root.parent().unwrap().join(format!("escape-{}.zip", std::process::id()));
+        for name in [escaped_name.as_str(), "nested/escape.zip", "C:\\escape.zip"] {
+            let asset = Asset {
+                name: name.to_string(),
+                size: 0,
+                sha256: None,
+                url: String::from("https://example.invalid/asset.zip"),
+            };
+            let error = download_asset("test", &asset, &root, None).expect_err("unsafe asset names are refused");
+            assert!(error.contains("unsafe release asset name"), "the refusal is explicit: {error}");
+        }
+        assert!(!escaped.exists(), "no parent-directory asset was written");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

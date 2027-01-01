@@ -391,13 +391,22 @@ pub(crate) fn park_bytes(name: &str, bytes: &[u8]) -> (Value, StatusCode) {
             Ok(path) => path,
             Err(reason) => return (stage_error(reason), StatusCode::FORBIDDEN),
         };
-        let part = match staged_resolve(&part_name, crate::path_gate::AccessMode::Write) {
-            Ok(path) => path,
-            Err(reason) => return (stage_error(reason), StatusCode::FORBIDDEN),
-        };
         if target.exists() { continue; }
-        if std::fs::write(&part, &bytes[..]).is_err() {
+        let (part, mut part_file) = match crate::compat::create_unique_temp_file(&root, &part_name) {
+            Ok(pair) => pair,
+            Err(_) => {
+                return (stage_error(format!("the staging folder {} refused the write", root.display())), StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        };
+        let write_result = std::io::Write::write_all(&mut part_file, &bytes[..]).and_then(|_| part_file.sync_all());
+        drop(part_file);
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&part);
             return (stage_error(format!("the staging folder {} refused the write", root.display())), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        if target.exists() {
+            let _ = std::fs::remove_file(&part);
+            continue;
         }
         match std::fs::rename(&part, &target) {
             Ok(()) => {

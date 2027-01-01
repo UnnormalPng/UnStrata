@@ -62,7 +62,7 @@ pub fn part_paths(dest_dir: &Path, file: &str) -> (PathBuf, PathBuf) {
     )
 }
 
-fn download_file_name_ok(file: &str) -> bool {
+pub(crate) fn download_file_name_ok(file: &str) -> bool {
     if file.is_empty() || file.contains("..") || file.starts_with('/') || file.ends_with('/') || file.contains("//") {
         return false;
     }

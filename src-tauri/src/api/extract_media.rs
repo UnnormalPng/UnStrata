@@ -1,6 +1,6 @@
 use super::*;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 // Audio and video carry no words in their bytes, so a media attachment answers with what this disk can
 // read out of them: whisper-cli transcribes speech, ffmpeg samples frames, and every frame is read
@@ -125,10 +125,14 @@ pub(crate) fn ppm_pixels(bytes: &[u8]) -> Option<(i32, i32, Vec<u8>)> {
 /// behind. Only folders this route made are ever touched.
 pub(crate) struct FrameFolder {
     pub folder: PathBuf,
+    owned: bool,
 }
 
 impl Drop for FrameFolder {
     fn drop(&mut self) {
+        if !self.owned || crate::path_gate::path_has_reparse_point(&self.folder, false) {
+            return;
+        }
         let _ = std::fs::remove_dir_all(&self.folder);
     }
 }
@@ -136,15 +140,31 @@ impl Drop for FrameFolder {
 /// Make the per-call frame folder under Release\\data. The name carries the clip it came from plus a
 /// nanosecond stamp, so two calls over the same file never write into each other's frames.
 pub(crate) fn frame_folder(state: &AppState, path: &PathBuf) -> FrameFolder {
+    static FRAME_MARK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let base = state.data_dir.join("media_frames");
     let shown = path.display().to_string();
     let leaf = safe_leaf(&leaf_of(&shown));
-    let stamp: u64 = SystemTime::now().duration_since(UNIX_EPOCH).map(|span| span.as_nanos() as u64).unwrap_or(0);
-    let folder = base.join(format!("{leaf}-{stamp}"));
-    // A call that could not make its own folder still owns that name: the Drop teardown then finds nothing
-    // to remove. Handing back the parent instead would let one failed call delete every other call's frames.
-    if std::fs::create_dir_all(&folder).is_err() { return FrameFolder { folder: folder } }
-    FrameFolder { folder: folder }
+    if crate::path_gate::path_has_reparse_point(&base, true) {
+        return FrameFolder { folder: base, owned: false };
+    }
+    if std::fs::create_dir_all(&base).is_err() || crate::path_gate::path_has_reparse_point(&base, false) {
+        return FrameFolder { folder: base, owned: false };
+    }
+    for _ in 0..128 {
+        let mark = FRAME_MARK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let folder = base.join(format!("{leaf}-{}-{mark}", std::process::id()));
+        match std::fs::create_dir(&folder) {
+            Ok(()) => {
+                if crate::path_gate::path_has_reparse_point(&folder, false) {
+                    let _ = std::fs::remove_dir(&folder);
+                    return FrameFolder { folder, owned: false };
+                }
+                return FrameFolder { folder, owned: true };
+            }
+            Err(_) => continue,
+        }
+    }
+    FrameFolder { folder: base.join(format!("{leaf}-unavailable")), owned: false }
 }
 
 /// The frame files this call wrote, in the order ffmpeg numbered them.
@@ -152,8 +172,12 @@ pub(crate) fn frame_names(folder: &PathBuf) -> Vec<PathBuf> {
     let mut names: Vec<PathBuf> = Vec::new();
     let Ok(entries) = std::fs::read_dir(folder) else { return names };
     for entry in entries.flatten() {
+        let path = entry.path();
+        if crate::path_gate::path_has_reparse_point(&path, false) {
+            continue;
+        }
         if let Ok(meta) = entry.metadata() {
-            if meta.is_file() { names.push(entry.path()) }
+            if meta.is_file() { names.push(path) }
         }
     }
     names
@@ -377,7 +401,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_unowned_frame_folder_is_never_recursively_deleted() {
+        let dir = std::env::temp_dir().join(format!("unstrata-frame-unowned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("existing folder");
+        std::fs::write(dir.join("keep.txt"), b"keep").expect("existing bytes");
+        {
+            let _holder = FrameFolder { folder: dir.clone(), owned: false };
+        }
+        assert!(dir.join("keep.txt").is_file(), "a failed creation does not own the existing folder");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn run_once(folder: PathBuf) {
-        let _holder = FrameFolder { folder: folder };
+        let _holder = FrameFolder { folder: folder, owned: true };
     }
 }

@@ -323,7 +323,7 @@ pub(crate) fn store_workspace_root(state: &AppState, raw: &str) -> Result<PathBu
     let chosen = validate_workspace_root_with_data(raw, Some(&state.data_dir))?;
     std::fs::create_dir_all(&state.data_dir).map_err(|e| format!("the data folder cannot be created: {e}"))?;
     let body = serde_json::json!({ "root": chosen.display().to_string(), "setAtMs": super::now_ms() });
-    std::fs::write(state.data_dir.join(WORKSPACE_FILE), body.to_string())
+    crate::compat::atomic_write_file(&state.data_dir.join(WORKSPACE_FILE), &body.to_string())
         .map_err(|e| format!("the workspace choice cannot be written: {e}"))?;
     Ok(chosen)
 }
@@ -2422,11 +2422,20 @@ pub(crate) async fn tools_execute(state: &Arc<AppState>, body: &[u8]) -> (Value,
         .duration_since(std::time::UNIX_EPOCH)
         .map(|span| span.as_nanos())
         .unwrap_or(0);
-    let out_path = tmp.join(format!("tool-{nonce}.out"));
-    let err_path = tmp.join(format!("tool-{nonce}.err"));
-    let open_capture = |path: &Path| -> std::io::Result<std::fs::File> {
-        std::fs::OpenOptions::new().create(true).truncate(true).write(true).open(path)
+    let (out_path, out_file) = match crate::compat::create_unique_temp_file(&tmp, "tool") {
+        Ok(pair) => pair,
+        Err(err) => return answer(-1, "error", &format!("the stdout capture file could not be created: {err}"), StatusCode::BAD_REQUEST),
     };
+    let (err_path, err_file) = match crate::compat::create_unique_temp_file(&tmp, "tool") {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = std::fs::remove_file(&out_path);
+            return answer(-1, "error", &format!("the stderr capture file could not be created: {err}"), StatusCode::BAD_REQUEST);
+        }
+    };
+    // Each spawn attempt gets its own handle to the same uniquely created capture. Retries never
+    // truncate a path that another process could have replaced.
+    let open_capture = |file: &std::fs::File| file.try_clone();
 
     // Performance Package 3: a cargo verification steps the ENGINE down to BELOW_NORMAL for the
     // duration of the run - the agent's loop spends minutes in `cargo test`, and the engine has no
@@ -2458,11 +2467,11 @@ pub(crate) async fn tools_execute(state: &Arc<AppState>, body: &[u8]) -> (Value,
         let resolved_program = crate::process_runner::resolve_windows_program(Path::new(&program), &env);
         let mut spawn_retries = 0usize;
         let spawned = loop {
-            let attempt_out = match open_capture(&out_path) {
+            let attempt_out = match open_capture(&out_file) {
                 Ok(file) => file,
                 Err(err) => return answer(-1, "error", &format!("the stdout capture file could not be opened: {err}"), StatusCode::BAD_REQUEST),
             };
-            let attempt_err = match open_capture(&err_path) {
+            let attempt_err = match open_capture(&err_file) {
                 Ok(file) => file,
                 Err(err) => {
                     let _ = std::fs::remove_file(&out_path);
@@ -2604,11 +2613,11 @@ pub(crate) async fn tools_execute(state: &Arc<AppState>, body: &[u8]) -> (Value,
     {
         let mut spawn_retries = 0usize;
         let mut child = loop {
-            let attempt_out = match open_capture(&out_path) {
+            let attempt_out = match open_capture(&out_file) {
                 Ok(file) => file,
                 Err(err) => return answer(-1, "error", &format!("the stdout capture file could not be opened: {err}"), StatusCode::BAD_REQUEST),
             };
-            let attempt_err = match open_capture(&err_path) {
+            let attempt_err = match open_capture(&err_file) {
                 Ok(file) => file,
                 Err(err) => {
                     let _ = std::fs::remove_file(&out_path);
@@ -2754,6 +2763,8 @@ pub(crate) async fn tools_execute(state: &Arc<AppState>, body: &[u8]) -> (Value,
         let job_ceiling = serde_json::Value::Null;
         (exit_code, status, reason, duration_ms, job_note, job_ceiling, job_closed, spawn_retries)
     };
+    drop(out_file);
+    drop(err_file);
     let stdout = read_tool_file(&out_path);
     let stderr = read_tool_file(&err_path);
     remove_tool_file(&out_path).await;
