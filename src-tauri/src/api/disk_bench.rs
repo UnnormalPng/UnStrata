@@ -2,7 +2,8 @@
 //!
 //! Two doors, both read-only over the kernel and both needing no admin rights:
 //!   * `GET /api/disk/drives` - the fixed drives the user can see, with their free space and a
-//!     writability probe, so a read-only or inaccessible volume never reaches the benchmark button.
+//!     read-only directory-permission check, so a read-only or inaccessible volume never reaches
+//!     the benchmark button without creating a probe file.
 //!   * `POST /api/disk/benchmark` - an unbuffered sequential read of a temp file on one chosen drive.
 //!     It runs only on an explicit click (the UI never calls it on its own), writes a 32 MiB file
 //!     with `FILE_FLAG_NO_BUFFERING`, reads it back through a 4096-byte-aligned buffer, and deletes the
@@ -65,30 +66,30 @@ fn win_error() -> String {
     }
 }
 
-/// Whether a drive can accept a new file: a probe file is created and deleted. This is the only honest
-/// way to tell a read-only or inaccessible volume apart without admin rights. The probe is tiny, named
-/// with the process id, and always removed.
+/// Test the directory's write permission without creating, writing or deleting anything. Opening an
+/// existing directory with GENERIC_WRITE and BACKUP_SEMANTICS performs the Windows access check;
+/// it does not prove that every later file creation will succeed, but it keeps the census read-only.
 fn is_writable(path: &str) -> bool {
     #[cfg(windows)]
     {
-        let probe = format!("{}unstrata_probe_{}.tmp", path, std::process::id());
-        let name = wide(&probe);
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let name = wide(path);
         let handle = unsafe {
             CreateFileW(
                 name.as_ptr(),
                 GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 std::ptr::null(),
-                CREATE_NEW,
-                0,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
                 std::ptr::null_mut(),
             )
         };
-        if handle.is_null() {
+        if handle.is_null() || handle == (-1_isize) as *mut std::ffi::c_void {
             return false;
         }
         unsafe { CloseHandle(handle) };
-        std::fs::remove_file(&probe).is_ok()
+        true
     }
     #[cfg(not(windows))]
     {
