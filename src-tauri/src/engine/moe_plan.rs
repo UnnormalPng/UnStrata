@@ -1127,6 +1127,22 @@ mod guards {
     }
 
     #[test]
+    fn sha256_matches_standard_long_and_padding_vectors() {
+        assert_eq!(
+            sha256_hex(&"The quick brown fox jumps over the lazy dog".as_bytes()),
+            "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592"
+        );
+        assert_eq!(
+            sha256_hex(&"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".as_bytes()),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            sha256_hex(&vec![b'a'; 1_000_000]),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
     fn a_flag_is_matched_as_its_own_token_and_not_inside_a_longer_one() {
         let help = String::from("usage: --threads N -t N --ubatch-size N\n  -ot, --override-tensor REGEX");
         assert!(help_supports(help.clone(), "-t".to_string()), "the short thread switch is its own token on this page");
