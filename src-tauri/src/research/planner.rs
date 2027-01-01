@@ -91,8 +91,8 @@ pub fn parse_plan(content: &str) -> Option<Vec<Subtask>> {
         let sources = node.get("sources").and_then(Value::as_array).cloned().unwrap_or_default();
         let specs: Vec<SourceSpec> = sources
             .iter()
-            .filter_map(source_spec_from_value)
-            .collect();
+            .map(source_spec_from_value)
+            .collect::<Option<Vec<_>>>()?;
         if specs.is_empty() {
             return None;
         }
@@ -232,6 +232,18 @@ mod tests {
         assert_eq!(source_spec_from_value(&Value::from("nope")), None);
         assert!(source_spec_from_value(&serde_json::json!({"kind": "web"})).is_none(), "web needs a url");
         assert!(source_spec_from_value(&serde_json::json!({"kind": "web", "url": "https://x"})).is_some());
+    }
+
+    #[test]
+    fn parse_plan_rejects_a_partially_invalid_source_list() {
+        let content = r#"{
+          "subtasks": [
+            {"id":"s1","title":"a","prompt":"read","verify":"quote found","sources":[{"kind":"web","url":"https://x"},{"kind":"web"}]},
+            {"id":"s2","title":"b","prompt":"search","verify":"hit","sources":[{"kind":"vault","query":"q"}]},
+            {"id":"s3","title":"c","prompt":"refs","verify":"refs listed","sources":[{"kind":"ast","name":"foo"}]}
+          ]
+        }"#;
+        assert!(parse_plan(content).is_none(), "a malformed source must not silently disappear from a plan");
     }
 
     #[test]
