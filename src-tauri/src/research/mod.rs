@@ -968,8 +968,8 @@ pub fn validate_id(id: &str) -> Result<(), String> {
     if id.contains("..") {
         return Err("dot-dot is traversal".to_string());
     }
-    if id.chars().any(|c| c.is_whitespace()) {
-        return Err("whitespace is not allowed".to_string());
+    if id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("whitespace and control characters are not allowed".to_string());
     }
     Ok(())
 }
@@ -1007,6 +1007,8 @@ mod tests {
         assert!(validate_id("").is_err(), "empty");
         assert!(validate_id("a b").is_err(), "space is unsafe");
         assert!(validate_id("a\nb").is_err(), "newline is unsafe");
+        assert!(validate_id("a\0b").is_err(), "NUL is unsafe");
+        assert!(validate_id("a\u{1}b").is_err(), "control characters are unsafe");
         assert!(validate_id(&"x".repeat(65)).is_err(), "too long");
     }
 
