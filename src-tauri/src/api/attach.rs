@@ -1,5 +1,5 @@
-// Host-side attachment reading. The composer writes one line per attachment - "Attached <path>" - and
-// leaves that line in the message, because the session file is words: a 4 MB workbook stored as its own
+// Host-side attachment reading. The composer writes one line per attachment - "Attached <path>" or
+// "Attachment: <path>" - and leaves that line in the message, because the session file is words: a 4 MB workbook stored as its own
 // text would turn every later turn into a re-send of those bytes and make the transcript unreadable in
 // the chat window. So the path travels, and the words are read here, at prompt-build time, into the copy
 // that goes to the engine. The stored message keeps only its line, which is what lets the same file be
@@ -18,14 +18,20 @@ pub(crate) const ATTACH_EACH_FLOOR_TOKENS: usize = 256usize;
 // A token is roughly four characters in this pack's vocab, which is what estimate_tokens assumes too.
 const CHARS_PER_TOKEN: usize = 4usize;
 
-/// The paths a user turn references, in the order they were attached. Only a line that starts with the
-/// word Attached counts: a person quoting "Attached below is the log" inside prose is not naming a file.
+/// The paths a user turn references, in the order they were attached. Only a line with one of the two
+/// host marker forms counts: prose such as "Attached below is the log" is not a file reference.
 pub(crate) fn attached_paths(text: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim_start();
-        if !trimmed.starts_with("Attached ") { continue; }
-        let named = trim_mark(&trimmed[9..]);
+        let carried = if let Some(rest) = trimmed.strip_prefix("Attached ") {
+            rest
+        } else if let Some(rest) = trimmed.strip_prefix("Attachment: ") {
+            rest
+        } else {
+            continue;
+        };
+        let named = trim_mark(carried);
         if named.is_empty() { continue; }
         if found.iter().any(|held| *held == named) { continue; }
         found.push(named);
@@ -285,6 +291,23 @@ mod tests {
         let text = out["messages"][0]["content"].as_str().unwrap_or("");
         assert!(text.contains("already_extracted=\"true\""), "the block carries the marker the model reads");
         assert!(text.contains("the words the workbook carries"), "and the file's own words made it into the copy");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_ui_attachment_marker_is_read_into_the_wire_copy() {
+        let dir = std::env::temp_dir().join(format!("unstrata-attach-live-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the live-ui attachment folder");
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, "the words the live UI attached").expect("the attachment fixture");
+        let shown = file.display().to_string();
+        let body = serde_json::json!({ "messages": [serde_json::json!({ "role": "user", "content": format!("Attachment: {}\nSummarise it.", shown) })] });
+        let state = AppState::new(dir.clone(), dir.clone());
+        let wire = inject(&state, &body.to_string().as_bytes());
+        let out: Value = serde_json::from_slice(&wire).expect("the wire copy is JSON");
+        let text = out["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(text.contains("already_extracted=\"true\""), "the live UI marker must trigger host extraction");
+        assert!(text.contains("the words the live UI attached"), "the attached file must reach the model");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
