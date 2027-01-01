@@ -63,12 +63,21 @@ fn acquire_runtime_lock(data_dir: &Path, id: &str, version: &str) -> Result<Runt
         const WAIT_ABANDONED: u32 = 0x80;
         let name = runtime_lock_name(data_dir, id, version);
         let wide = crate::win_ffi::wide(&name);
-        let handle = unsafe { crate::win_ffi::CreateMutexW(std::ptr::null(), 1, wide.as_ptr()) };
+        let handle = unsafe { crate::win_ffi::CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
         if handle.is_null() {
             return Err(format!("the runtime lock could not be created: error {}", unsafe { crate::win_ffi::GetLastError() }));
         }
         let waited = unsafe { crate::win_ffi::WaitForSingleObject(handle, 5000) };
-        if waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED {
+        if waited == WAIT_ABANDONED {
+            // The previous owner died. Release the ownership granted by the wait before returning
+            // an error, so this abandoned mutex cannot wedge every later promotion attempt.
+            unsafe {
+                crate::win_ffi::ReleaseMutex(handle);
+                crate::win_ffi::CloseHandle(handle);
+            }
+            return Err(String::from("the previous runtime owner exited; inspect the runtime state before retrying"));
+        }
+        if waited != WAIT_OBJECT_0 {
             unsafe { crate::win_ffi::CloseHandle(handle) };
             return Err(format!("the runtime is busy in another process (wait result {waited})"));
         }
