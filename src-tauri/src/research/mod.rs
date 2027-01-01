@@ -573,48 +573,106 @@ pub fn cancelled(state: &AppState, session_id: &str, job_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Register the cancellation flag for a job (replacing any stale one).
-pub fn register_cancel(state: &AppState, session_id: &str, job_id: &str) -> Arc<AtomicBool> {
-    let flag = Arc::new(AtomicBool::new(false));
-    state
-        .research_cancel
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert((session_id.to_string(), job_id.to_string()), flag.clone());
-    flag
+/// The persisted state or live-worker result that prevented a job claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClaimError {
+    Running,
+    AlreadyDone,
+    Settled(Option<String>),
+    NotFound,
 }
 
-/// RAII guard: clears the job's cancellation flag when it goes out of scope, including when the
-/// worker task panics, so a panicking run can never leave the job wedged as running forever.
+/// Claim one job while holding the registry lock. The persisted read and the live-flag insertion
+/// are one transaction: two start/resume requests cannot both spawn a worker for the same ids.
+/// The active flag remains present until the worker has saved its final state and its guard drops.
+fn claim_job(
+    state: &AppState,
+    session_id: &str,
+    job_id: &str,
+    resume: bool,
+) -> Result<(Option<Job>, Arc<AtomicBool>), ClaimError> {
+    let mut flags = state
+        .research_cancel
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let key = (session_id.to_string(), job_id.to_string());
+    let existing = load_job(state, session_id, job_id);
+    if let Some(job) = &existing {
+        match job.status {
+            Status::Done => return Err(ClaimError::AlreadyDone),
+            Status::Cancelled | Status::Failed if !resume => {
+                return Err(ClaimError::Settled(job.error.clone()));
+            }
+            _ => {}
+        }
+    } else if resume {
+        return Err(ClaimError::NotFound);
+    }
+    if flags.contains_key(&key) {
+        return Err(ClaimError::Running);
+    }
+    let flag = Arc::new(AtomicBool::new(false));
+    flags.insert(key, flag.clone());
+    Ok((existing, flag))
+}
+
+fn claim_error(error: ClaimError, job_id: &str) -> (Value, StatusCode) {
+    match error {
+        ClaimError::Running => (
+            serde_json::json!({ "status": "running", "job_id": job_id }),
+            StatusCode::CONFLICT,
+        ),
+        ClaimError::AlreadyDone => (
+            serde_json::json!({ "status": "already_done", "job_id": job_id }),
+            StatusCode::CONFLICT,
+        ),
+        ClaimError::Settled(error) => (
+            serde_json::json!({ "status": "settled", "job_id": job_id, "error": error.unwrap_or_default() }),
+            StatusCode::CONFLICT,
+        ),
+        ClaimError::NotFound => (
+            serde_json::json!({ "status": "not_found", "job_id": job_id }),
+            StatusCode::NOT_FOUND,
+        ),
+    }
+}
+
+/// RAII guard: clears only the flag owned by this worker. A stale guard can never remove a newer
+/// claim, and a panicking run still releases its claim after its final state has been persisted.
 pub(crate) struct CancelClearGuard {
     state: Arc<AppState>,
     session_id: String,
     job_id: String,
+    flag: Arc<AtomicBool>,
 }
 
 impl CancelClearGuard {
-    fn new(state: &Arc<AppState>, session_id: &str, job_id: &str) -> Self {
+    fn new(state: &Arc<AppState>, session_id: &str, job_id: &str, flag: Arc<AtomicBool>) -> Self {
         Self {
             state: state.clone(),
             session_id: session_id.to_string(),
             job_id: job_id.to_string(),
+            flag,
         }
     }
 }
 
 impl Drop for CancelClearGuard {
     fn drop(&mut self) {
-        clear_cancel(&self.state, &self.session_id, &self.job_id);
+        clear_cancel(&self.state, &self.session_id, &self.job_id, &self.flag);
     }
 }
 
-/// Clear the cancellation flag for a job once it has settled.
-pub fn clear_cancel(state: &AppState, session_id: &str, job_id: &str) {
-    state
+/// Clear the cancellation flag only if it is still the flag owned by this worker.
+fn clear_cancel(state: &AppState, session_id: &str, job_id: &str, flag: &Arc<AtomicBool>) {
+    let mut flags = state
         .research_cancel
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .remove(&(session_id.to_string(), job_id.to_string()));
+        .unwrap_or_else(|p| p.into_inner());
+    let key = (session_id.to_string(), job_id.to_string());
+    if flags.get(&key).map(|current| Arc::ptr_eq(current, flag)).unwrap_or(false) {
+        flags.remove(&key);
+    }
 }
 
 /// The research folder for one session: `data/sessions/{session_id}/research`.
@@ -636,18 +694,25 @@ pub fn load_job(state: &AppState, session_id: &str, job_id: &str) -> Option<Job>
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Persist a job atomically: write to a temp file in the same folder, then rename over the target so
-/// a crash never leaves a half-written job behind.
+/// Persist a job through the shared atomic writer. Its unique same-folder temp file, sync and
+/// retrying rename prevent concurrent writers or a stale predictable temp path from corrupting or
+/// blocking a job update.
 pub fn save_job(state: &AppState, job: &Job) -> Result<(), String> {
     let path = job_path(state, &job.session_id, &job.id);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("cannot create research dir: {e}"))?;
     }
     let bytes = serde_json::to_string(job).map_err(|e| format!("cannot serialize the job: {e}"))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes.as_bytes()).map_err(|e| format!("cannot write the job: {e}"))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("cannot move the job into place: {e}"))?;
-    Ok(())
+    crate::compat::atomic_write_file(&path, &bytes).map_err(|e| format!("cannot save the job: {e}"))
+}
+
+/// Mark a job failed without discarding its persisted DAG, retained sources or prior report.
+fn fail_job(state: &AppState, session_id: &str, job_id: &str, query: &str, why: String) {
+    let mut job = load_job(state, session_id, job_id)
+        .unwrap_or_else(|| Job::new(session_id, job_id, query));
+    job.status = Status::Failed;
+    job.error = Some(why);
+    let _ = save_job(state, &job);
 }
 
 /// Bounded retention: keep at most `max_recent` settled jobs per session (done / cancelled / failed),
@@ -729,39 +794,15 @@ pub(crate) async fn start(state: &Arc<AppState>, body: &[u8]) -> (Value, StatusC
         return (json_error("query is required"), StatusCode::BAD_REQUEST);
     }
 
-    // A job that is already running cannot be started twice; a settled one is refused so the caller
-    // sees the stored state through /status instead. A persisted in-flight status with no live
-    // cancellation flag is stale state left by a previous process (crash or panic): the job is
-    // restarted from its persisted DAG instead of being refused forever.
-    let existing = load_job(state, &session_id, &job_id);
-    if let Some(existing) = existing {
-        let live = cancel_flag(state, &session_id, &job_id).is_some();
-        match existing.status {
-            Status::Done => {
-                return (
-                    serde_json::json!({ "status": "already_done", "job_id": job_id }),
-                    StatusCode::CONFLICT,
-                );
-            }
-            Status::Cancelled | Status::Failed => {
-                return (
-                    serde_json::json!({ "status": "settled", "job_id": job_id, "error": existing.error.clone().unwrap_or_default() }),
-                    StatusCode::CONFLICT,
-                );
-            }
-            _ if live => {
-                return (
-                    serde_json::json!({ "status": "running", "job_id": job_id }),
-                    StatusCode::CONFLICT,
-                );
-            }
-            _ => {}
-        }
-    }
+    // Claim the persisted job and its live flag in one transaction. A stale in-flight status with
+    // no active worker remains resumable after a crash or panic.
+    let (_, flag) = match claim_job(state, &session_id, &job_id, false) {
+        Ok(claimed) => claimed,
+        Err(error) => return claim_error(error, &job_id),
+    };
 
-    // Register the cancellation flag, then hand the job to a background task so the request returns
-    // immediately and the person can poll or cancel.
-    register_cancel(state, &session_id, &job_id);
+    // Hand the claimed job to a background task so the request returns immediately and the person
+    // can poll or cancel.
     let engine = ResearchEngine::native(state, crate::api::engine_base());
     let state_clone = state.clone();
     let session_id_clone = session_id.clone();
@@ -770,16 +811,13 @@ pub(crate) async fn start(state: &Arc<AppState>, body: &[u8]) -> (Value, StatusC
     tokio::spawn(async move {
         // The guard clears the flag even if the run panics, so a crashed worker can never leave
         // the job wedged as running.
-        let _clear = CancelClearGuard::new(&state_clone, &session_id_clone, &job_id_clone);
+        let _clear = CancelClearGuard::new(&state_clone, &session_id_clone, &job_id_clone, flag);
         match engine.run(&state_clone, &session_id_clone, &job_id_clone, &query_clone).await {
             Ok(job) => {
                 prune_jobs(&state_clone, &job.session_id, 20);
             }
             Err(why) => {
-                let mut job = Job::new(&session_id_clone, &job_id_clone, &query_clone);
-                job.status = Status::Failed;
-                job.error = Some(why);
-                let _ = save_job(&state_clone, &job);
+                fail_job(&state_clone, &session_id_clone, &job_id_clone, &query_clone, why);
             }
         }
     });
@@ -876,49 +914,29 @@ pub(crate) async fn resume(state: &Arc<AppState>, body: &[u8]) -> (Value, Status
         return (json_error(&format!("job_id: {why}")), StatusCode::BAD_REQUEST);
     }
 
-    let Some(job) = load_job(state, &session_id, &job_id) else {
-        return (
-            serde_json::json!({ "status": "not_found", "job_id": job_id }),
-            StatusCode::NOT_FOUND,
-        );
+    // A settled job can be resumed, but only through the same atomic claim as start. A persisted
+    // in-flight status without an active worker remains recoverable after a crash.
+    let (job, flag) = match claim_job(state, &session_id, &job_id, true) {
+        Ok(claimed) => claimed,
+        Err(error) => return claim_error(error, &job_id),
     };
-    if job.status == Status::Done {
-        return (
-            serde_json::json!({ "status": "already_done", "job_id": job_id }),
-            StatusCode::CONFLICT,
-        );
-    }
-    if job.status == Status::Planning || job.status == Status::Running {
-        // Only a live cancellation flag means the job is actually running in this process; a
-        // persisted in-flight status without one is stale state from a previous process and is
-        // resumed instead of refused forever.
-        if cancel_flag(state, &session_id, &job_id).is_some() {
-            return (
-                serde_json::json!({ "status": "running", "job_id": job_id }),
-                StatusCode::CONFLICT,
-            );
-        }
-    }
-
-    // A settled job is restarted: register a fresh cancellation flag and run it to completion.
-    register_cancel(state, &session_id, &job_id);
+    let Some(job) = job else {
+        return (json_error("the job disappeared before resume"), StatusCode::NOT_FOUND);
+    };
+    let query_clone = job.query.clone();
     let engine = ResearchEngine::native(state, crate::api::engine_base());
     let state_clone = state.clone();
     let session_id_clone = session_id.clone();
     let job_id_clone = job_id.clone();
     tokio::spawn(async move {
-        // The guard clears the flag even if the run panics, so a crashed worker can never leave
-        // the job wedged as running.
-        let _clear = CancelClearGuard::new(&state_clone, &session_id_clone, &job_id_clone);
-        match engine.run(&state_clone, &session_id_clone, &job_id_clone, &job.query).await {
+        // The guard clears only this claim, even if the run panics.
+        let _clear = CancelClearGuard::new(&state_clone, &session_id_clone, &job_id_clone, flag);
+        match engine.run(&state_clone, &session_id_clone, &job_id_clone, &query_clone).await {
             Ok(_) => {
                 prune_jobs(&state_clone, &session_id_clone, 20);
             }
             Err(why) => {
-                let mut job = job.clone();
-                job.status = Status::Failed;
-                job.error = Some(why);
-                let _ = save_job(&state_clone, &job);
+                fail_job(&state_clone, &session_id_clone, &job_id_clone, &query_clone, why);
             }
         }
     });
@@ -1008,5 +1026,97 @@ mod tests {
         assert_eq!(loaded.query, "q");
         assert_eq!(loaded.status, Status::Planning);
         let _ = std::fs::remove_dir_all("/tmp/unstrata-research-rt");
+    }
+
+    #[test]
+    fn save_job_ignores_a_stale_predictable_temp_path() {
+        let dir = std::env::temp_dir().join(format!("unstrata-research-stale-temp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = crate::AppState::new(dir.clone(), dir.join("data"));
+        let job = Job::new("s1", "j1", "q");
+        let path = job_path(&state, "s1", "j1");
+        std::fs::create_dir_all(path.parent().expect("job parent")).expect("research folder");
+        std::fs::create_dir_all(path.with_extension("json.tmp")).expect("stale temp directory");
+        save_job(&state, &job).expect("a stale old temp path must not block an atomic save");
+        assert_eq!(load_job(&state, "s1", "j1").expect("job was saved").query, "q");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_live_job_claim_is_not_replaced() {
+        let state = crate::AppState::new(std::path::PathBuf::from("/r"), std::path::PathBuf::from("/data"));
+        let (_, first) = claim_job(&state, "s1", "j1", false).expect("first claim");
+        assert!(matches!(claim_job(&state, "s1", "j1", false), Err(ClaimError::Running)));
+        assert!(std::sync::Arc::ptr_eq(&first, &cancel_flag(&state, "s1", "j1").expect("live flag")));
+        clear_cancel(&state, "s1", "j1", &first);
+        let (_, second) = claim_job(&state, "s1", "j1", false).expect("claim after settlement");
+        assert!(!std::sync::Arc::ptr_eq(&first, &second));
+        clear_cancel(&state, "s1", "j1", &second);
+    }
+
+    #[test]
+    fn concurrent_job_claims_have_exactly_one_winner() {
+        let state = std::sync::Arc::new(crate::AppState::new(
+            std::path::PathBuf::from("/r"),
+            std::path::PathBuf::from("/data"),
+        ));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                let state = state.clone();
+                let barrier = barrier.clone();
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    claim_job(&state, "s1", "j1", false)
+                }));
+            }
+            let mut winners = 0;
+            let mut running = 0;
+            for handle in handles {
+                match handle.join().expect("claim thread") {
+                    Ok(_) => winners += 1,
+                    Err(ClaimError::Running) => running += 1,
+                    other => panic!("unexpected claim result: {other:?}"),
+                }
+            }
+            assert_eq!(winners, 1, "exactly one worker may be claimed");
+            assert_eq!(running, 1, "the other request must observe the live claim");
+        });
+    }
+
+    #[test]
+    fn fail_job_preserves_the_persisted_research_state() {
+        let dir = std::env::temp_dir().join(format!("unstrata-research-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = crate::AppState::new(dir.clone(), dir.join("data"));
+        let mut job = Job::new("s1", "j1", "q");
+        job.status = Status::Running;
+        job.subtasks.push(Subtask {
+            id: "s1".to_string(),
+            title: "retained".to_string(),
+            prompt: "p".to_string(),
+            sources: Vec::new(),
+            verify: "v".to_string(),
+            status: "done".to_string(),
+            claims: Vec::new(),
+        });
+        job.sources.push(Source {
+            id: "src-1".to_string(),
+            kind: "vault".to_string(),
+            title: "retained source".to_string(),
+            url: None,
+            text: "retained text".to_string(),
+        });
+        job.report = Some("prior report".to_string());
+        save_job(&state, &job).expect("fixture saved");
+        fail_job(&state, "s1", "j1", "q", "engine failed".to_string());
+        let failed = load_job(&state, "s1", "j1").expect("failed job saved");
+        assert_eq!(failed.status, Status::Failed);
+        assert_eq!(failed.error.as_deref(), Some("engine failed"));
+        assert_eq!(failed.subtasks.len(), 1, "the DAG survives failure");
+        assert_eq!(failed.sources.len(), 1, "retained sources survive failure");
+        assert_eq!(failed.report.as_deref(), Some("prior report"), "the prior report survives failure");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
