@@ -102,10 +102,12 @@ pub fn offload_block(
                 }
             }
         }
-        if let (Some(flag), false) = (ot_flag, ot_patterns.is_empty()) {
-            args.push(flag.to_string());
-            args.push(ot_patterns.join(","));
-            override_emitted = true;
+        if let Some(flag) = ot_flag {
+            if !ot_patterns.is_empty() {
+                args.push(flag.to_string());
+                args.push(ot_patterns.join(","));
+                override_emitted = true;
+            }
         }
     }
     // All layers on the card: with the `-ot` lines above, the listed tensors stay on CPU no matter
@@ -344,5 +346,37 @@ fn load_mode_block(
         } else {
             notes.push(format!("--lazy-mode {l}: this binary's page never named it, so it is not passed"));
         }
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn parsed_over_vram_tensors_emit_a_nonempty_override() {
+        let scan = crate::engine::ModelScan {
+            has_ple: true,
+            ..Default::default()
+        };
+        let mut args = Vec::new();
+        let mut notes = Vec::new();
+        let overrides = LaunchOverrides::default();
+        offload_block(
+            &mut args,
+            &mut notes,
+            "  -ot, --override-tensor REGEX\n",
+            Some(&scan),
+            true,
+            0,
+            true,
+            1024 * 1024,
+            1024 * 1024 * 1024,
+            &overrides,
+        );
+        assert!(args.windows(2).any(|pair| {
+            pair[0] == "-ot" && pair[1].contains("per_layer_token_embd")
+        }), "the parsed PLE tensor must be pinned instead of emitting an empty override: {args:?}");
+        assert!(!args.iter().any(|arg| arg.is_empty()), "no empty argv value is emitted: {args:?}");
     }
 }

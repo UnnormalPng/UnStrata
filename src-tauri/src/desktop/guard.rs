@@ -183,9 +183,16 @@ pub fn listed(name: &str, allowed: &[String]) -> bool {
     if name.is_empty() {
         return false;
     }
-    let lowered = name.to_lowercase();
-    let bare = if lowered.ends_with(".exe") { lowered[..(lowered.len() - 4usize)].to_string() } else { lowered.clone() };
-    allowed.iter().any(|entry| *entry == lowered || *entry == bare)
+    let bare = |value: &str| {
+        let lowered = value.to_lowercase();
+        if lowered.ends_with(".exe") {
+            lowered[..(lowered.len() - 4usize)].to_string()
+        } else {
+            lowered
+        }
+    };
+    let wanted = bare(name);
+    allowed.iter().any(|entry| bare(entry) == wanted)
 }
 
 /// The refusal for a label that commits something, unless the caller echoed this turn's token. WHY labels

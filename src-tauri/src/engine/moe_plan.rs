@@ -596,18 +596,14 @@ pub fn probe_help_fresh(exe: &Path) -> String {
 fn plan_u32(file: &mut std::fs::File) -> Option<u32> {
     use std::io::Read;
     let mut b = [0u8; 4];
-    if file.read(&mut b).ok()? != 4 {
-        return None;
-    }
+    file.read_exact(&mut b).ok()?;
     Some(u32::from_le_bytes(b))
 }
 
 fn plan_u64(file: &mut std::fs::File) -> Option<u64> {
     use std::io::Read;
     let mut b = [0u8; 8];
-    if file.read(&mut b).ok()? != 8 {
-        return None;
-    }
+    file.read_exact(&mut b).ok()?;
     Some(u64::from_le_bytes(b))
 }
 
@@ -620,9 +616,7 @@ fn plan_string(file: &mut std::fs::File) -> Option<String> {
         return None;
     }
     let mut b = vec![0u8; len as usize];
-    if file.read(&mut b).ok()? != len as usize {
-        return None;
-    }
+    file.read_exact(&mut b).ok()?;
     String::from_utf8(b).ok()
 }
 

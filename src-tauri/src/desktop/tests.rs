@@ -59,6 +59,8 @@ fn an_unnamed_window_cannot_be_allowed_to_receive_a_click() {
     let empty: Vec<String> = Vec::new();
     assert!(!listed("", &empty), "an unnamed window has no identity to allow");
     assert!(listed("notepad.exe", &["notepad".to_string()]), "App settings shows the name without the extension, Win32 reports it with one");
+    assert!(listed("notepad", &["notepad.exe".to_string()]), "the default allowlist also matches the bare Win32 name");
+    assert!(listed("code", &["Code.exe".to_string()]), "case and extension do not change the executable identity");
     assert!(!listed("anything.exe", &["notepad.exe".to_string()]), "an executable off the list is refused rather than skipped quietly");
 }
 
