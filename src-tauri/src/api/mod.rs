@@ -1752,17 +1752,34 @@ pub(crate) fn os_random(bytes: &mut [u8]) -> bool {
     }
 }
 
+const TOKEN_COMPARE_MAX_BYTES: usize = 4096;
+
 fn constant_time_digest_eq(left: &str, right: &str) -> subtle::Choice {
     use subtle::ConstantTimeEq;
+    // Hash the same fixed-size buffer for every input. Longer keys are refused instead of making
+    // hash time depend on key length; length equality is combined into the final Choice as well.
+    let mut left_buffer = [0u8; TOKEN_COMPARE_MAX_BYTES];
+    let mut right_buffer = [0u8; TOKEN_COMPARE_MAX_BYTES];
+    let left_bytes = left.as_bytes();
+    let right_bytes = right.as_bytes();
+    let left_len = left_bytes.len().min(TOKEN_COMPARE_MAX_BYTES);
+    let right_len = right_bytes.len().min(TOKEN_COMPARE_MAX_BYTES);
+    for index in 0..TOKEN_COMPARE_MAX_BYTES {
+        left_buffer[index] = if index < left_len { left_bytes[index] } else { 0 };
+        right_buffer[index] = if index < right_len { right_bytes[index] } else { 0 };
+    }
     let mut left_stream = crate::engine::moe_plan::Sha256Stream::new();
-    left_stream.update(left.as_bytes());
+    left_stream.update(&left_buffer);
     let left_digest = left_stream.finish_hex();
     let mut right_stream = crate::engine::moe_plan::Sha256Stream::new();
-    right_stream.update(right.as_bytes());
+    right_stream.update(&right_buffer);
     let right_digest = right_stream.finish_hex();
-    // Both inputs are reduced to a fixed-size digest before comparison. This avoids the
-    // length-dependent early return in slice equality and compares every digest byte.
-    left_digest.as_bytes().ct_eq(right_digest.as_bytes())
+    let digest_equal = left_digest.as_bytes().ct_eq(right_digest.as_bytes());
+    let lengths_equal = subtle::Choice::from(u8::from(left_bytes.len() == right_bytes.len()));
+    let within_limit = subtle::Choice::from(u8::from(
+        left_bytes.len() <= TOKEN_COMPARE_MAX_BYTES && right_bytes.len() <= TOKEN_COMPARE_MAX_BYTES
+    ));
+    digest_equal & lengths_equal & within_limit
 }
 
 pub(crate) fn constant_time_text_eq(left: &str, right: &str) -> bool {
@@ -8142,6 +8159,18 @@ mod pass9b_tests {
         assert!(token_matches("a", "a"));
         assert!(constant_time_text_eq("", ""), "the general text comparator keeps empty equality");
         assert!(!token_matches("", ""), "the token door still refuses empty tokens");
+    }
+
+    #[test]
+    fn token_comparison_bounds_long_keys_and_length_differences() {
+        let maximum = "a".repeat(TOKEN_COMPARE_MAX_BYTES);
+        assert!(constant_time_text_eq(&maximum, &maximum));
+        let different = format!("{}b", &maximum[..maximum.len() - 1]);
+        assert!(!constant_time_text_eq(&maximum, &different));
+        let shorter = "a".repeat(16);
+        assert!(!constant_time_text_eq(&maximum, &shorter));
+        let too_long = format!("{maximum}a");
+        assert!(!constant_time_text_eq(&too_long, &too_long), "over-limit keys fail closed");
     }
 
     #[cfg(windows)]
