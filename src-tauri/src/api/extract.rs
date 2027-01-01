@@ -507,7 +507,7 @@ pub(crate) fn extract_document(state: &AppState, body: &[u8]) -> (Value, StatusC
     let zipped = bytes.starts_with(b"PK\x03\x04");
     let mut zip_budget = ZipReadBudget::new(EXTRACT_MAX_FILE_BYTES as usize);
 
-    let (format, text, note) = if ext == "docx" || (zipped && zip_entry_with_budget(&bytes, "word/document.xml", &mut zip_budget).is_some()) {
+    let (format, text, note) = if ext == "docx" || (zipped && zip_entry_declared_size(&bytes, "word/document.xml").is_some()) {
         let Some(xml) = zip_entry_with_budget(&bytes, "word/document.xml", &mut zip_budget).and_then(|raw| String::from_utf8(raw).ok()) else {
             return (
                 extract_error("word/document.xml is not in this archive; it is not a DOCX"),
@@ -515,7 +515,7 @@ pub(crate) fn extract_document(state: &AppState, body: &[u8]) -> (Value, StatusC
             );
         };
         ("docx", docx_text(strip_bom(&xml)), String::from("paragraphs joined by newlines"))
-    } else if ext == "xlsx" || (zipped && zip_entry_with_budget(&bytes, "xl/worksheets/sheet1.xml", &mut zip_budget).is_some()) {
+    } else if ext == "xlsx" || (zipped && zip_entry_declared_size(&bytes, "xl/worksheets/sheet1.xml").is_some()) {
         let sheet_name = pick_sheet(&bytes);
         let Some(sheet) = zip_entry_with_budget(&bytes, &sheet_name, &mut zip_budget).and_then(|raw| String::from_utf8(raw).ok()) else {
             return (

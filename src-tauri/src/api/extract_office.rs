@@ -236,7 +236,8 @@ fn odp_shape<'a>(zip: &'a [u8], budget: &mut ZipReadBudget) -> Option<(&'a str, 
 
 fn odt_shape<'a>(zip: &'a [u8], budget: &mut ZipReadBudget) -> Option<(&'a str, String, String)> {
     let Some(raw) = zip_entry_with_budget(zip, "content.xml", budget) else { return None; };
-    if odf_kind(zip, budget) != "" && odf_kind(zip, budget) != "odt" { return None; }
+    let kind = odf_kind(zip, budget);
+    if kind != "" && kind != "odt" { return None; }
     let xml = String::from_utf8_lossy(&raw[..]).to_string();
     let paragraphs = texts_inside(&xml, "text:p");
     if paragraphs.len() == 0usize { return None; }
@@ -252,7 +253,8 @@ fn odt_shape<'a>(zip: &'a [u8], budget: &mut ZipReadBudget) -> Option<(&'a str, 
 
 fn ods_shape<'a>(zip: &'a [u8], budget: &mut ZipReadBudget) -> Option<(&'a str, String, String)> {
     let Some(raw) = zip_entry_with_budget(zip, "content.xml", budget) else { return None; };
-    if odf_kind(zip, budget) != "" && odf_kind(zip, budget) != "ods" { return None; }
+    let kind = odf_kind(zip, budget);
+    if kind != "" && kind != "ods" { return None; }
     let xml = String::from_utf8_lossy(&raw[..]).to_string();
     if !xml.contains("<table:row") { return None; }
     let rows = row_breaks(&xml);
@@ -349,7 +351,7 @@ fn fb2_shape(bytes: &[u8]) -> Option<(&str, String, String)> {
 
 #[cfg(test)]
 mod guards {
-    use super::{office_reader, texts_inside, strip_tags, digit_run, part_names_sorted, slide_breaks, cut_line};
+    use super::{office_reader, office_reader_with_budget, texts_inside, strip_tags, digit_run, part_names_sorted, slide_breaks, cut_line};
     use std::io::Write;
 
     // The archive builder mirrors the one in ./tests.rs: a stored or deflated entry with a real checksum, so
@@ -464,6 +466,18 @@ mod guards {
         };
         assert!(text.contains("region | sales"), "the header row keeps its cells apart");
         assert_eq!(note, "2 row(s) read, first 2 shown in full", "the note counts rows, it does not guess a limit");
+    }
+
+    #[test]
+    fn an_open_document_budget_charges_its_mimetype_once() {
+        let content = b"<text:p>ok</text:p>";
+        let mimetype = b"application/vnd.oasis.opendocument.text";
+        let archive = zip_pack(&[("mimetype", mimetype), ("content.xml", content)], false);
+        let exact = content.len() + mimetype.len();
+        let Some((_format, _text, note)) = office_reader_with_budget(&archive, "odt", exact) else {
+            panic!("an exact aggregate budget must fit one read of each part");
+        };
+        assert_ne!(note, "archive decompression budget exceeded", "the mimetype is inspected once, not charged twice");
     }
 
     #[test]
