@@ -294,7 +294,7 @@ pub(crate) fn compact_messages(messages: Vec<Value>, ceiling: u64) -> Vec<Value>
         .iter()
         .map(|m| {
             let text = scrub_thoughts(&strip_memory_block(m["content"].as_str().unwrap_or("")));
-            format!("{}: {}", m["role"].as_str().unwrap_or("user"), text.chars().take(80).collect::<String>())
+            format!("{}: {}", prompt_role(m["role"].as_str()), text.chars().take(80).collect::<String>())
         })
         .collect::<Vec<String>>()
         .join(" | ");
@@ -384,6 +384,17 @@ pub(crate) fn compact_messages(messages: Vec<Value>, ceiling: u64) -> Vec<Value>
 /// message, and a chat template quoted inside a prompt is the shape an injected turn would use. The
 /// field never travels to the engine, and a frame whose content is not plain text keeps its parts
 /// untouched - the quote is dropped there rather than corrupting the attachment shape.
+fn prompt_role(role: Option<&str>) -> &'static str {
+    match role {
+        Some("system") => "system",
+        Some("user") => "user",
+        Some("assistant") => "assistant",
+        Some("tool") => "tool",
+        Some("function") => "function",
+        _ => "unknown",
+    }
+}
+
 pub(crate) fn apply_quote_frames(messages: Vec<Value>) -> Vec<Value> {
     messages
         .into_iter()
@@ -392,7 +403,7 @@ pub(crate) fn apply_quote_frames(messages: Vec<Value>) -> Vec<Value> {
             if let Some(map) = frame.as_object_mut() {
                 map.remove("quote");
             }
-            let role = quote["role"].as_str().unwrap_or("assistant").to_string();
+            let role = prompt_role(quote["role"].as_str());
             let text = quote["text"].as_str().unwrap_or("").chars().take(4000).collect::<String>();
             let Some(prefix) = frame["content"].as_str().map(str::to_string) else { return frame };
             let clean = crate::web::crawler::sanitize_for_prompt(&text);
@@ -740,9 +751,10 @@ pub(crate) async fn send_with_header_timeout_and_cut_for(
 ) -> Result<reqwest::Response, String> {
     let send = request.send();
     tokio::pin!(send);
+    let deadline = timeout.map(|value| tokio::time::Instant::now() + value);
     loop {
         if let Some(timeout) = timeout {
-            let remaining = tokio::time::Instant::now() + timeout;
+            let remaining = deadline.unwrap_or_else(|| tokio::time::Instant::now() + timeout);
             tokio::select! {
                 result = &mut send => return result.map_err(|err| err.to_string()),
                 _ = tokio::time::sleep_until(remaining) => {

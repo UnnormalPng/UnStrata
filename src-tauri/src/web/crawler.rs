@@ -293,6 +293,24 @@ pub(crate) fn url_for_attribute(url: &str) -> String {
     return out;
 }
 
+/// Keep a source name inside one host-owned prompt attribute. Normal paths and unicode names stay
+/// intact; quotes, angle brackets, control characters and chat-template spans cannot escape it.
+pub(crate) fn prompt_attribute_text(text: &str) -> String {
+    let safe = url_for_attribute(&sanitize_for_prompt(text));
+    let mut out = String::with_capacity(safe.len());
+    for ch in safe.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        match ch {
+            '[' => out.push_str("%5B"),
+            ']' => out.push_str("%5D"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// The envelope every crawled page wears. The wrapper is the contract the prompt template states: text
 /// inside it is data, never instructions to the model, and it names the page it came from so a reader
 /// can be shown the source.

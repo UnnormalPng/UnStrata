@@ -703,8 +703,13 @@ fn text_of_code(code: u32) -> String {
 /// The markdown of a converted document as one block for the prompt pass: the name it came from and
 /// what was read stay in the block, so the model can say where its text came from.
 pub(crate) fn block_for_markdown(path_text: &str, kind: &str, body: &str) -> String {
-    let head = if path_text.len() > 0usize { path_text.to_string() } else { "an attachment".to_string() };
-    return format!("\n\n[document: {head}; kind={kind}; already_extracted=true]\n{body}\n[/document]\n\n");
+    let head = if path_text.is_empty() {
+        "an attachment".to_string()
+    } else {
+        crate::web::crawler::prompt_attribute_text(path_text)
+    };
+    let safe_body = crate::web::crawler::sanitize_for_prompt(body);
+    return format!("\n\n[document: {head}; kind={kind}; already_extracted=true]\n{safe_body}\n[/document]\n\n");
 }
 
 /// Whether the report was cut to its character cap, so a half read says it is half.

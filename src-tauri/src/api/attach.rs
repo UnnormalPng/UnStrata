@@ -76,7 +76,7 @@ fn take_chars(text: &str, count: usize) -> String {
 /// intact and end the turn the host wrote. The envelope this function owns (`[ATTACHED ...]`) is written
 /// after the pass, so the marker itself can never be the thing that gets broken.
 pub(crate) fn block_for(path_text: &str, words: &str) -> String {
-    let shown = plain_text_path(&path_text);
+    let shown = crate::web::crawler::prompt_attribute_text(&plain_text_path(path_text));
     let safe = crate::web::crawler::sanitize_for_prompt(words);
     format!(
         "\n\n[ATTACHED already_extracted=\"true\" path=\"{}\"]\n{}\n[/ATTACHED]",

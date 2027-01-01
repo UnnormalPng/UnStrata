@@ -164,9 +164,10 @@ pub(crate) fn ffmpeg_path(state: &AppState) -> Result<PathBuf, String> {
 /// CPU work that must not sit on the async pump while every other request in this window waits on it.
 async fn fresh_parse(state: &AppState, body: &[u8]) -> (Value, StatusCode) {
     let exe_dir = state.exe_dir.clone();
+    let data_dir = state.data_dir.clone();
     let owned_body = body.to_vec();
     match tokio::task::spawn_blocking(move || {
-        let reader_state = AppState::new(exe_dir.clone(), exe_dir);
+        let reader_state = AppState::new(exe_dir, data_dir);
         extract_document(&reader_state, &owned_body)
     }).await {
         Ok(pair) => pair,
@@ -277,6 +278,24 @@ mod guards {
         let name = "row-known";
         store(name, (serde_json::json!({}), StatusCode::OK));
         assert_eq!(lookup("row-unknown"), None, "a key nobody stored cannot answer");
+    }
+
+    #[tokio::test]
+    async fn fresh_parse_keeps_the_real_data_dir_guard() {
+        let root = std::env::temp_dir().join(format!("unstrata-extract-data-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe = root.join("exe");
+        let data = root.join("data");
+        std::fs::create_dir_all(&exe).expect("exe folder");
+        std::fs::create_dir_all(&data).expect("data folder");
+        let secret = data.join("runtime.token");
+        std::fs::write(&secret, b"do not extract this").expect("token fixture");
+        let state = AppState::new(exe, data);
+        let body = serde_json::json!({ "path": secret.to_string_lossy() }).to_string();
+        let (value, status) = fresh_parse(&state, body.as_bytes()).await;
+        assert_ne!(status, StatusCode::OK, "the data-dir runtime secret must not be extracted: {value}");
+        assert_ne!(value["ok"].as_bool(), Some(true), "the parse did not bypass the data-dir guard: {value}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
 }
