@@ -312,6 +312,7 @@ pub(crate) fn ssrf_blocked_host(host: &str) -> bool {
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
+                || v4.is_multicast()
                 || octets[0] == 10
                 || (octets[0] == 172 && (octets[1] & 0xf0) == 16)
                 || (octets[0] == 192 && octets[1] == 168)
@@ -341,6 +342,7 @@ pub(crate) fn ssrf_blocked_host(host: &str) -> bool {
             }
             v6.is_loopback()
                 || v6.is_unspecified()
+                || v6.is_multicast()
                 // fc00::/7 is the unique-local range; fe80::/10 is link-local.
                 || (segments[0] & 0xfe00) == 0xfc00
                 || (segments[0] & 0xffc0) == 0xfe80
@@ -888,8 +890,19 @@ pub(crate) async fn web_read_page(data_dir: &Path, body: &[u8]) -> (Value, Statu
 /// and loopback shape, so the external reader never becomes a hop into the local network.
 async fn fetch_jina(target: &str) -> Result<(String, u16), String> {
     let url = format!("{JINA_READER_PREFIX}{target}");
-    let Some(client) = exa_client() else {
-        return Err(String::from("the hardened Markdown Reader client could not be built"));
+    // This fallback is a separate trust boundary. Do not inherit the pooled client's redirect or
+    // proxy behavior: a reader response must not turn into an unguarded socket to another host.
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(WEB_SEARCH_TIMEOUT_SECS))
+        .connect_timeout(Duration::from_secs(WEB_SEARCH_CONNECT_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(std::sync::Arc::new(SsrfGuardResolver))
+        .no_proxy()
+        .user_agent(WEB_SEARCH_USER_AGENT)
+        .build()
+    {
+        Ok(client) => client,
+        Err(err) => return Err(format!("the hardened Markdown Reader client could not be built: {err}")),
     };
     let sent = client
         .get(&url)
@@ -2103,6 +2116,16 @@ mod tests {
             CappedBody::Read(bytes) => assert_eq!(bytes.len(), 1024, "a small body reads whole"),
             other => panic!("a 1 KiB body reads clean: {other:?}"),
         }
+    }
+
+    #[test]
+    fn multicast_address_literals_are_refused_before_any_socket() {
+        for host in ["224.0.0.1", "ff02::1"] {
+            assert!(ssrf_blocked_host(host), "multicast {host} is not a public page target");
+        }
+        assert!(read_page_target("http://224.0.0.1/").is_err());
+        assert!(read_page_target("http://[ff02::1]/").is_err());
+        assert!(!ssrf_blocked_host("8.8.8.8"), "an ordinary public address remains allowed");
     }
 
     /// The BOM strip on the settings read: a web_search.json saved with a UTF-8 BOM still answers
