@@ -275,6 +275,10 @@ fn decode_streams(bytes: &[u8]) -> (Vec<String>, bool) {
     let mut exceeded = false;
     let mut cursor = 0usize;
     while let Some(found) = find_bytes(bytes, b"stream", cursor) {
+        if found >= 3 && &bytes[found - 3..found] == b"end" {
+            cursor = found + 6;
+            continue;
+        }
         cursor = found + 6;
         let stop = match find_bytes(bytes, b"endstream", cursor) {
             Some(found) => found,
@@ -520,5 +524,21 @@ mod guards {
         let (streams, exceeded) = decode_streams(&page);
         assert!(exceeded, "the cumulative stream ceiling must bite");
         assert_eq!(streams.len(), 1, "the stream past the budget is not decoded");
+    }
+
+    #[test]
+    fn endstream_is_not_mistaken_for_a_new_stream() {
+        let page = pdf_two_streams(
+            "<< /Type /Page >>",
+            b"BT\n(First) Tj\nET",
+            "<< /Type /Page >>",
+            b"BT\n(Second) Tj\nET",
+        );
+        let (streams, exceeded) = decode_streams(&page);
+        assert!(!exceeded, "two small streams stay within the budget");
+        assert_eq!(streams.len(), 2, "endstream must not start a phantom stream");
+        let (_kind, body, _note) = read_pdf(&page);
+        assert_eq!(body.matches("First").count(), 1, "the first page text is not duplicated");
+        assert_eq!(body.matches("Second").count(), 1, "the second page text is not duplicated");
     }
 }
