@@ -1,15 +1,16 @@
 use super::*;
+use std::io::Read as _;
 
 /// One parse per file version instead of one per turn. A conversation asks about the same attachment
 /// many times, and re-reading a workbook or unpacking an archive on every turn spends exactly the CPU
 /// a small local model already owns. The key carries everything that would change the answer: the
-/// resolved path, the file fingerprint (its size plus its modification time), and the two settings
-/// that steer extraction - the video frame rate and the image fallback mode. Editing the file or
-/// flipping either setting therefore reads fresh instead of replaying an old answer, and a request
-/// that carries base64 has no file on disk to fingerprint, so it runs uncached rather than pretending
-/// a memory blob has a version. The reply shape never changes between a hit and a fresh parse, so the
-/// composer cannot tell them apart and does not need to: an answer for the same file version is the
-/// same text either way.
+/// resolved path, a SHA-256 content fingerprint, and the two settings that steer extraction - the
+/// video frame rate and the image fallback mode. Editing the file or flipping either setting therefore
+/// reads fresh instead of replaying an old answer, including a same-size replacement with a restored
+/// modification time. A request that carries base64 has no file on disk to fingerprint, so it runs
+/// uncached rather than pretending a memory blob has a version. The reply shape never changes between
+/// a hit and a fresh parse, so the composer cannot tell them apart and does not need to: an answer for
+/// the same file version is the same text either way.
 pub(crate) const EXTRACT_CACHE_ENTRIES: usize = 64;
 
 pub(crate) static EXTRACT_CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (Value, StatusCode)>>> =
@@ -18,6 +19,24 @@ pub(crate) static EXTRACT_CACHE: std::sync::LazyLock<std::sync::Mutex<std::colle
 /// The cache key for a request, or nothing when the request has no file on disk to version. The output
 /// cap and the two preference parts arrive from the settings surface; when a caller has not sent them
 /// the defaults match the shipped defaults, so an unset preference and an explicit default share one row.
+fn content_fingerprint(path: &std::path::Path) -> Option<String> {
+    let metadata = path.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > crate::api::extract::EXTRACT_MAX_FILE_BYTES {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hash = crate::engine::moe_plan::Sha256Stream::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).ok()?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    Some(hash.finish_hex())
+}
+
 pub(crate) fn cache_name(state: &AppState, body: &[u8]) -> Option<String> {
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
@@ -35,7 +54,7 @@ pub(crate) fn cache_name(state: &AppState, body: &[u8]) -> Option<String> {
         Some(found) => found,
         None => return None,
     };
-    let fingerprint_value: u64 = match fingerprint(&path) {
+    let fingerprint_value: String = match content_fingerprint(&path) {
         Some(value) => value,
         None => return None,
     };
@@ -253,6 +272,24 @@ mod guards {
         std::fs::write(root.join("notes.md"), b"two and longer\n").ok();
         let after = cache_name(&state, br#"{"path":"notes.md"}"#);
         assert_ne!(before, after, "the fingerprint moves with the file so a fresh parse runs");
+    }
+
+    #[test]
+    fn same_size_and_mtime_replacement_does_not_reuse_a_stale_key() {
+        let root = std::env::temp_dir().join(format!("unstrata-extract-cache-time-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("temp folder");
+        let path = root.join("notes.md");
+        std::fs::write(&path, b"one\n").expect("first version");
+        let state = AppState::new(root.clone(), root.clone());
+        let before = cache_name(&state, br#"{"path":"notes.md"}"#);
+        let modified = std::fs::metadata(&path).expect("metadata").modified().expect("mtime");
+        std::fs::write(&path, b"two\n").expect("same-size replacement");
+        let file = std::fs::OpenOptions::new().write(true).open(&path).expect("open replacement");
+        file.set_modified(modified).expect("restore mtime");
+        let after = cache_name(&state, br#"{"path":"notes.md"}"#);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_ne!(before, after, "same-size and same-mtime content replacement must change the extraction key");
     }
 
     #[test]
