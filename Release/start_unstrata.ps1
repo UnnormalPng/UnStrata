@@ -15,7 +15,7 @@ if (-not $resolved) {
 $Exe = $resolved.Path
 $explorer = Get-Process explorer -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($explorer) {
-    Start-Process -FilePath "explorer.exe" -ArgumentList $Exe
+    Start-Process -FilePath "explorer.exe" -ArgumentList ('"' + $Exe + '"')
     Write-Output "launched through explorer.exe (outside this shell's job): $Exe"
 } else {
     Start-Process -FilePath $Exe -WindowStyle Hidden
