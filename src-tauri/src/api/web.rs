@@ -1037,6 +1037,9 @@ pub(crate) fn web_config_write(state: &AppState, patch: &Value) -> (Value, Statu
                 if key == "searxngUrl" && (!parsed.username().is_empty() || parsed.password().is_some()) {
                     return (serde_json::json!({ "ok": false, "reason": format!("{key} must not include credentials") }), StatusCode::BAD_REQUEST);
                 }
+                if key == "searxngUrl" && !searxng_base_shape_ok(&parsed) {
+                    return (serde_json::json!({ "ok": false, "reason": format!("{key} must not include a query or fragment") }), StatusCode::BAD_REQUEST);
+                }
                 if key == "searxngUrl" && is_cloud_metadata_host(parsed.host_str().unwrap_or("")) {
                     return (serde_json::json!({ "ok": false, "reason": format!("{key} must not point at a cloud metadata address") }), StatusCode::BAD_REQUEST);
                 }
@@ -1641,6 +1644,10 @@ fn percent_encode(text: &str) -> String {
     out
 }
 
+fn searxng_base_shape_ok(url: &reqwest::Url) -> bool {
+    url.query().is_none() && url.fragment().is_none()
+}
+
 fn searxng_origin_allowed(origin: &reqwest::Url, target: &reqwest::Url) -> bool {
     target.scheme() == origin.scheme()
         && target.host_str() == origin.host_str()
@@ -1673,6 +1680,9 @@ async fn search_via_searxng(state: &AppState, query: &str, num: usize) -> Result
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(String::from("credentials in the SearXNG address are refused"));
+    }
+    if !searxng_base_shape_ok(&parsed) {
+        return Err(String::from("the SearXNG address must not include a query or fragment"));
     }
     let local = super::modular_tools::loopback_url(&base);
     if !local {
@@ -2163,6 +2173,13 @@ mod tests {
             CappedBody::Read(bytes) => assert_eq!(bytes.len(), 1024, "a small body reads whole"),
             other => panic!("a 1 KiB body reads clean: {other:?}"),
         }
+    }
+
+    #[test]
+    fn searxng_base_rejects_query_and_fragment_shapes() {
+        assert!(searxng_base_shape_ok(&reqwest::Url::parse("http://127.0.0.1:8080/base").expect("base")));
+        assert!(!searxng_base_shape_ok(&reqwest::Url::parse("http://127.0.0.1:8080/base?x=1").expect("query")));
+        assert!(!searxng_base_shape_ok(&reqwest::Url::parse("http://127.0.0.1:8080/base#fragment").expect("fragment")));
     }
 
     #[test]
