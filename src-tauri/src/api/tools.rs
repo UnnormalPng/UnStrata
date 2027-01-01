@@ -5811,14 +5811,29 @@ pub(crate) fn checkpoint_prune(state: &AppState, before_ms: u64) -> (Value, Stat
     for entry in entries.flatten() {
         let path = entry.path();
         let id = entry.file_name().to_string_lossy().to_string();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            kept += 1;
+            continue;
+        };
+        let complete = std::fs::read_to_string(path.join("manifest.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .is_some();
+        if !meta.is_dir() || !checkpoint_id_ok(&id) || !complete || path_has_reparse_point(&path, true) {
+            kept += 1;
+            continue;
+        }
         let born = id
             .strip_prefix("ckpt-")
             .and_then(|rest| rest.split('-').next())
             .and_then(|t| t.parse::<u64>().ok());
         match born {
             Some(ts) if ts >= before_ms => {
-                let _ = std::fs::remove_dir_all(&path);
-                removed += 1;
+                if std::fs::remove_dir_all(&path).is_ok() {
+                    removed += 1;
+                } else {
+                    kept += 1;
+                }
             }
             _ => kept += 1,
         }
@@ -5855,6 +5870,26 @@ fn checkpoint_id_ok(id: &str) -> bool {
 
 fn checkpoint_sha_ok(sha: &str) -> bool {
     sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn checkpoint_blob(dir: &Path, sha: &str) -> Result<Vec<u8>, String> {
+    if !checkpoint_sha_ok(sha) {
+        return Err(String::from("the checkpoint blob name is not a SHA-256 digest"));
+    }
+    let blob = dir.join(format!("{sha}.bin"));
+    if path_has_reparse_point(&blob, true) {
+        return Err(String::from("the checkpoint blob or one of its parents is a reparse point"));
+    }
+    let meta = std::fs::symlink_metadata(&blob)
+        .map_err(|why| format!("the checkpoint blob could not be inspected: {why}"))?;
+    if !meta.is_file() || meta.len() > COW_MAX_FILE_BYTES {
+        return Err(String::from("the checkpoint blob is not a bounded regular file"));
+    }
+    let bytes = std::fs::read(&blob).map_err(|why| format!("the checkpoint blob could not be read: {why}"))?;
+    if !sha_hex(&bytes).eq_ignore_ascii_case(sha) {
+        return Err(String::from("the checkpoint blob bytes do not match their SHA-256 name"));
+    }
+    Ok(bytes)
 }
 
 fn checkpoint_dir(state: &AppState, id: &str) -> Result<PathBuf, String> {
@@ -5990,19 +6025,10 @@ pub(crate) fn restore_checkpoint(state: &AppState, id: &str, what: &str) -> (Val
             }
             match entry["origSha"].as_str() {
                 Some(sha) => {
-                    if !checkpoint_sha_ok(sha) {
-                        errors.push(format!("{}: the checkpoint blob name is not a SHA-256 digest", path.display()));
-                        continue;
-                    }
-                    let blob = dir.join(format!("{sha}.bin"));
-                    if path_has_reparse_point(&blob, false) {
-                        errors.push(format!("{}: the checkpoint blob is a reparse point", path.display()));
-                        continue;
-                    }
-                    let bytes = match std::fs::read(&blob) {
+                    let bytes = match checkpoint_blob(&dir, sha) {
                         Ok(bytes) => bytes,
                         Err(why) => {
-                            errors.push(format!("{}: the checkpoint blob could not be read: {why}", path.display()));
+                            errors.push(format!("{}: {why}", path.display()));
                             continue;
                         }
                     };
@@ -6177,19 +6203,33 @@ pub(crate) fn checkpoint_diff(state: &AppState, id: &str, wanted: &str) -> (Valu
             );
         }
     }
-    let read_side = |sha: Option<&str>| -> Vec<String> {
-        sha.and_then(|s| {
-            let blob = dir.join(format!("{s}.bin"));
-            if path_has_reparse_point(&blob, false) {
-                return None;
+    let read_side = |sha: Option<&str>| -> Result<Vec<String>, String> {
+        match sha {
+            Some(sha) => {
+                let bytes = checkpoint_blob(&dir, sha)?;
+                Ok(String::from_utf8_lossy(&bytes).lines().map(str::to_string).collect())
             }
-            std::fs::read(blob).ok()
-        })
-            .map(|bytes| String::from_utf8_lossy(&bytes).lines().map(str::to_string).collect())
-            .unwrap_or_default()
+            None => Ok(Vec::new()),
+        }
     };
-    let before = read_side(entry["origSha"].as_str());
-    let after = read_side(entry["afterSha"].as_str());
+    let before = match read_side(entry["origSha"].as_str()) {
+        Ok(lines) => lines,
+        Err(why) => {
+            return (
+                serde_json::json!({ "status": "error", "error": format!("the checkpoint original blob is invalid: {why}") }),
+                StatusCode::BAD_REQUEST,
+            );
+        }
+    };
+    let after = match read_side(entry["afterSha"].as_str()) {
+        Ok(lines) => lines,
+        Err(why) => {
+            return (
+                serde_json::json!({ "status": "error", "error": format!("the checkpoint resulting blob is invalid: {why}") }),
+                StatusCode::BAD_REQUEST,
+            );
+        }
+    };
     let mut prefix = 0usize;
     while prefix < before.len() && prefix < after.len() && before[prefix] == after[prefix] {
         prefix += 1;
@@ -7424,6 +7464,64 @@ mod checkpoint_guard_tests {
         let (_value, status) = restore_checkpoint(&state, "ckpt-safe", "files");
         assert_ne!(status, StatusCode::OK, "an invalid blob name is refused");
         assert_eq!(std::fs::read(&victim).expect("victim bytes"), b"keep me");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkpoint_blobs_verify_bytes_and_accept_uppercase_legacy_names() {
+        let root = std::env::temp_dir().join(format!("unstrata-checkpoint-hash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("checkpoint root");
+        let original = b"original bytes";
+        let sha = sha_hex(original);
+        let upper = sha.to_ascii_uppercase();
+        let blob = root.join(format!("{upper}.bin"));
+        std::fs::write(&blob, original).expect("original blob");
+        assert_eq!(checkpoint_blob(&root, &upper).expect("uppercase legacy blob"), original);
+        std::fs::write(&blob, b"tampered bytes").expect("tampered blob");
+        assert!(checkpoint_blob(&root, &upper).is_err(), "a hash-named blob must contain the named bytes");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_refuses_tampered_blob_bytes_without_touching_the_target() {
+        let root = std::env::temp_dir().join(format!("unstrata-checkpoint-tamper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe = root.join("exe");
+        let data = root.join("data");
+        std::fs::create_dir_all(&exe).expect("workspace");
+        std::fs::create_dir_all(&data).expect("data");
+        let state = AppState::new(exe.clone(), data);
+        let victim = exe.join("victim.txt");
+        std::fs::write(&victim, b"keep me").expect("victim");
+        let dir = checkpoint_root(&state).join("ckpt-tamper");
+        std::fs::create_dir_all(&dir).expect("checkpoint");
+        let sha = sha_hex(b"expected original");
+        std::fs::write(dir.join(format!("{sha}.bin")), b"not the expected original").expect("tampered blob");
+        let manifest = serde_json::json!({
+            "id": "ckpt-tamper",
+            "files": [{ "path": victim.to_string_lossy(), "origSha": sha, "afterSha": null }],
+            "chat": null
+        });
+        std::fs::write(dir.join("manifest.json"), manifest.to_string()).expect("manifest");
+        let (_value, status) = restore_checkpoint(&state, "ckpt-tamper", "files");
+        assert_ne!(status, StatusCode::OK, "tampered checkpoint bytes are refused");
+        assert_eq!(std::fs::read(&victim).expect("victim bytes"), b"keep me");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_keeps_an_incomplete_checkpoint_instead_of_deleting_it() {
+        let root = std::env::temp_dir().join(format!("unstrata-checkpoint-prune-incomplete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = AppState::new(root.join("exe"), root.join("data"));
+        let checkpoint = checkpoint_root(&state).join("ckpt-9000-incomplete");
+        std::fs::create_dir_all(&checkpoint).expect("incomplete checkpoint");
+        let (value, status) = checkpoint_prune(&state, 5000);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["removed"], serde_json::json!(0));
+        assert_eq!(value["kept"], serde_json::json!(1));
+        assert!(checkpoint.exists(), "a checkpoint still being written is not pruned");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
