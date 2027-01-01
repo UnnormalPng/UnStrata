@@ -9,6 +9,7 @@
 
 use crate::engine::updater::{extract_zip_to_dir, validate_download_file};
 use serde_json::Value;
+use std::io::Write as _;
 use std::path::Path;
 
 /// One tool the bootstrap can install on demand. The URL, the size and the SHA-256 are pinned to the
@@ -93,6 +94,38 @@ pub(crate) fn install_bootstrap_bytes(exe_dir: &Path, tool: &BootstrapTool, byte
     outcome
 }
 
+fn copy_install_file(source: &Path, destination: &Path) -> Result<(), String> {
+    if crate::path_gate::path_has_reparse_point(destination, true) {
+        return Err(format!("the install target is a reparse point: {}", destination.display()));
+    }
+    let parent = destination.parent().ok_or_else(|| format!("the install target has no parent: {}", destination.display()))?;
+    let name = destination.file_name().map(|value| value.to_string_lossy().to_string()).unwrap_or_else(|| String::from("target"));
+    let (tmp, mut output) = crate::compat::create_unique_temp_file(parent, &format!("{name}.install"))
+        .map_err(|e| format!("cannot create an install fragment for {}: {e}", destination.display()))?;
+    let mut input = match std::fs::File::open(source) {
+        Ok(input) => input,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("cannot read {}: {err}", source.display()));
+        }
+    };
+    let copy_result = std::io::copy(&mut input, &mut output)
+        .and_then(|_| output.flush())
+        .and_then(|_| output.sync_all());
+    drop(output);
+    drop(input);
+    if let Err(err) = copy_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot copy {}: {err}", destination.display()));
+    }
+    let (rename_result, _) = crate::compat::rename_over(&tmp, destination);
+    if let Err(err) = rename_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot install {}: {err}", destination.display()));
+    }
+    Ok(())
+}
+
 fn install_bootstrap_staged(exe_dir: &Path, tool: &BootstrapTool, stage_zip: &Path) -> Result<Value, String> {
     // The two independent checks before any byte may reach the release folder.
     validate_download_file(stage_zip, tool.size, &tool.sha256).map_err(|e| format!("verification failed: {e}"))?;
@@ -118,7 +151,7 @@ fn install_bootstrap_staged(exe_dir: &Path, tool: &BootstrapTool, stage_zip: &Pa
                 let destination = dir.join(target);
                 crate::download::prepare_download_target(exe_dir, &destination, true)
                     .map_err(|e| format!("cannot install {}: {e}", target))?;
-                std::fs::copy(&src, &destination).map_err(|e| format!("cannot install {}: {e}", target))?;
+                copy_install_file(&src, &destination).map_err(|e| format!("cannot install {}: {e}", target))?;
             }
             Ok(())
         })();
@@ -131,7 +164,7 @@ fn install_bootstrap_staged(exe_dir: &Path, tool: &BootstrapTool, stage_zip: &Pa
         let destination = dir.join(target);
         crate::download::prepare_download_target(exe_dir, &destination, true)
             .map_err(|e| format!("cannot install {}: {e}", target))?;
-        std::fs::copy(stage_zip, &destination)
+        copy_install_file(stage_zip, &destination)
             .map_err(|e| format!("cannot install {}: {e}", target))?;
     }
     Ok(serde_json::json!({

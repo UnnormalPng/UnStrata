@@ -1461,11 +1461,11 @@ pub(crate) fn download_asset(channel: &str, asset: &Asset, dest_dir: &Path, expe
                 let _ = std::fs::remove_file(&part);
                 return Err(e);
             }
-            let _ = std::fs::remove_file(&final_path);
-            std::fs::rename(&part, &final_path).map_err(|e| {
+            let (rename_result, _) = crate::compat::rename_over(&part, &final_path);
+            if let Err(err) = rename_result {
                 let _ = std::fs::remove_file(&part);
-                format!("cannot stage {}: {e}", final_path.display())
-            })?;
+                return Err(format!("cannot stage {}: {err}", final_path.display()));
+            }
             Ok(final_path)
         }
         Err(e) => {

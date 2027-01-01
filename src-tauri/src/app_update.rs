@@ -26,7 +26,7 @@
 
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// The repository the manifest and the files are read from. A policy constant the operator moves with
@@ -386,13 +386,16 @@ fn download_file_hashed(
         }
     }
     let declared = response.content_length().unwrap_or(max_bytes);
-    crate::net_guards::bounded_io::copy_capped_and_sha256(
+    let result = crate::net_guards::bounded_io::copy_capped_and_sha256(
         &mut response,
         &mut file,
         max_bytes,
         |received| note("downloading", entry_path, done, total, received, declared),
     )
-    .map_err(|e| format!("{}: {e}", safe_url.as_str()))
+    .map_err(|e| format!("{}: {e}", safe_url.as_str()))?;
+    file.flush().map_err(|e| format!("{}: the download could not be flushed: {e}", entry_path))?;
+    file.sync_all().map_err(|e| format!("{}: the download could not be synced: {e}", entry_path))?;
+    Ok(result)
 }
 
 /// The apply: walk the plan, download and verify every changed file, delete the removed ones, and
@@ -567,6 +570,10 @@ fn build_updater_command(
 /// next check names the difference again.
 fn spawn_replacement(release_root: &Path) {
     let new_path = release_root.join(SELF_BINARY).with_extension("exe.new");
+    if crate::path_gate::path_has_reparse_point(&new_path, true) {
+        note_apply_error("the staged replacement binary is a reparse point; nothing was spawned");
+        return;
+    }
     if !new_path.exists() {
         note_apply_error("the staged binary is not on disk; the swap was not prepared");
         return;
@@ -615,6 +622,10 @@ pub fn await_and_replace(pid: u32, release_root: &Path) {
     }
     let new_path = release_root.join(SELF_BINARY).with_extension("exe.new");
     let canonical = release_root.join(SELF_BINARY);
+    if crate::path_gate::path_has_reparse_point(&new_path, true) || crate::path_gate::path_has_reparse_point(&canonical, true) {
+        eprintln!("[unstrata_v2] the replacement or canonical path is a reparse point; nothing was moved");
+        return;
+    }
     if !new_path.exists() {
         eprintln!("[unstrata_v2] the staged binary is gone; this copy boots from the image it is");
         return;
