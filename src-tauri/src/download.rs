@@ -369,8 +369,12 @@ fn partial_range_error(offset: u64, expected: u64, header: Option<&str>) -> Opti
         return Some(String::from("the server answered 206 with a reversed Content-Range; the fragment was left untouched"));
     }
     if expected > 0 {
-        if total != Some(expected) {
-            return Some(format!("the answer's Content-Range does not name the repository size {expected}; the fragment was left untouched"));
+        // A wildcard total is valid HTTP and is checked again by the final size/hash gate. Only a
+        // contradictory numeric total is refused here; rejecting `*` would break valid CDNs.
+        if let Some(total) = total {
+            if total != expected {
+                return Some(format!("the answer's Content-Range totals {total} bytes but the repository names {expected}; the fragment was left untouched"));
+            }
         }
         if last >= expected {
             return Some(String::from("the answer's Content-Range extends past the repository size; the fragment was left untouched"));
@@ -1199,8 +1203,9 @@ mod tests {
         assert!(partial_range_error(5000, 10000, None).is_some(), "a 206 without Content-Range is refused");
         assert!(partial_range_error(5000, 10000, Some("garbage")).is_some());
         assert!(partial_range_error(5000, 10000, Some("bytes 0-9999/10000")).is_some());
-        assert!(partial_range_error(5000, 10000, Some("bytes 5000-9999/*")).is_some(), "a known repository size must be named");
+        assert!(partial_range_error(5000, 10000, Some("bytes 5000-9999/*")).is_none(), "a wildcard total remains compatible and is checked at completion");
         assert!(partial_range_error(5000, 10000, Some("bytes 5000-10000/10000")).is_some(), "the range cannot extend past the file");
+        assert!(partial_range_error(5000, 10000, Some("bytes 5000-9999/10001")).is_some(), "a contradictory numeric total is refused");
         assert!(partial_range_error(5000, 10000, Some("bytes 5000-9999/10000")).is_none());
         assert!(partial_range_error(5000, 0, Some("bytes 5000-9999/*")).is_none(), "unknown total sizes remain supported");
     }
