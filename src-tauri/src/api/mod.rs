@@ -7554,11 +7554,11 @@ pub async fn serve(port: u16, ui_root: PathBuf, state: Arc<AppState>) -> Result<
     // endpoint is put back into memory before the first request can arrive. Without this the host
     // would answer embedded after a reboot even though the person chose an external provider.
     init_external_base(&state);
-    // The audit trail runs on its own blocking thread. A request pushes a masked line into an
-    // unbounded channel and returns; nothing in a reply path ever waits for the disk, and the
-    // `data/logs` folder is created by the writer rather than by startup, so a missing folder cannot
-    // fail the app.
-    let (audit_tx, audit_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    // The audit trail runs on its own blocking thread. A request pushes a masked line into a bounded
+    // channel with try_send and returns; a full queue drops the line instead of growing without limit,
+    // and nothing in a reply path ever waits for the disk. The `data/logs` folder is created by the
+    // writer rather than by startup, so a missing folder cannot fail the app.
+    let (audit_tx, audit_rx) = tokio::sync::mpsc::channel::<String>(audit::AUDIT_QUEUE_CAPACITY);
     state.audit.attach(audit_tx);
     let trail = audit::audit_path(&state.data_dir);
     let done = state.audit.done();

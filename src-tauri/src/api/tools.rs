@@ -414,8 +414,12 @@ pub(crate) fn tools_inline_preview(text: &str) -> String {
 /// Where a stream too large for the answer went. The file lives under `data/temp` with the rest of this
 /// host's scratch and is swept by the same pass that sweeps the capture files.
 pub(crate) fn spool_tool_output(tmp: &Path, nonce: u128, stream: &str, text: &str) -> Option<std::path::PathBuf> {
-    let path = tmp.join(format!("tool-spool-{nonce}-{stream}.txt"));
-    if std::fs::write(&path, text).is_err() {
+    let name = format!("tool-spool-{nonce}-{stream}");
+    let (path, mut file) = crate::compat::create_unique_temp_file(tmp, &name).ok()?;
+    let result = std::io::Write::write_all(&mut file, text.as_bytes()).and_then(|_| file.sync_all());
+    drop(file);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&path);
         return None;
     }
     Some(path)
@@ -908,6 +912,16 @@ pub(crate) fn note_prompt(state: &AppState, text: &str) {
 /// bytes the turn started with. Answers with a note when the file is too large to hold.
 pub(crate) fn cow_snapshot(state: &AppState, path: &Path) -> Option<String> {
     let key = crate::win::path_key(path);
+    // The read is deliberately outside the mutex: a slow or locked file must not stall every other
+    // snapshot and prompt operation. The second containment check below still keeps the first
+    // snapshot when two callers race for the same path.
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => None,
+        Err(why) => {
+            return Some(format!("the current bytes could not be read: {why}; this edit is not undoable through undo_edit"));
+        }
+    };
     let mut store = match state.cow.lock() {
         Ok(store) => store,
         Err(_) => return None,
@@ -915,22 +929,21 @@ pub(crate) fn cow_snapshot(state: &AppState, path: &Path) -> Option<String> {
     if store.current.contains_key(&key) {
         return None;
     }
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(_) => {
+    match bytes {
+        None => {
             // The file does not exist yet: undo of this write deletes it again.
             store.current.insert(key, CowEntry { path: path.to_path_buf(), original: None, written: None });
-            return None;
+            None
         }
-    };
-    if bytes.len() as u64 > COW_MAX_FILE_BYTES {
-        return Some(format!(
+        Some(bytes) if bytes.len() as u64 > COW_MAX_FILE_BYTES => Some(format!(
             "the file is {} bytes, over the {COW_MAX_FILE_BYTES} CoW snapshot cap: this edit is not undoable through undo_edit",
             bytes.len()
-        ));
+        )),
+        Some(bytes) => {
+            store.current.insert(key, CowEntry { path: path.to_path_buf(), original: Some(bytes), written: None });
+            None
+        }
     }
-    store.current.insert(key, CowEntry { path: path.to_path_buf(), original: Some(bytes), written: None });
-    None
 }
 
 /// Record the bytes this host wrote, so `undo_edit` can tell "nobody moved since us" from
@@ -1011,27 +1024,23 @@ fn cow_restore(state: &AppState, store: &mut std::collections::HashMap<String, C
 /// Byte-exact atomic restore: temp in the file's own folder, flush, rename. The text doors all
 /// write UTF-8, but a snapshot must be able to put back whatever bytes it took without assuming.
 fn restore_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path.parent().ok_or("the file has no folder to restore into")?;
-    let name = path.file_name().ok_or("the file has no name to restore under")?;
-    let temp = parent.join(format!("{}.cow-restore-{}", name.to_string_lossy(), std::process::id()));
-    {
-        let mut file = std::fs::File::create(&temp).map_err(|why| format!("the temp file could not be made: {why}"))?;
-        std::io::Write::write_all(&mut file, bytes).map_err(|why| format!("the bytes could not be written: {why}"))?;
-        file.sync_all().map_err(|why| format!("the write could not be flushed: {why}"))?;
-    }
-    std::fs::rename(&temp, path).map_err(|why| {
-        let _ = std::fs::remove_file(&temp);
-        format!("the rename onto the original failed: {why}")
-    })
+    // The shared writer creates a unique sibling with create_new, rejects reparse targets, syncs the
+    // bytes, and retries transient rename locks. A fixed PID-only temp name is not safe here.
+    crate::compat::atomic_write_bytes(path, bytes)
 }
 
 /// POST /api/tools/undo_edit {}: put back every file the previous prompt's writes touched, from
 /// the CoW buffer. The mtime refresh comes with the rename; a file somebody else edited since our
 /// write is refused, not clobbered, and named in `conflicts`.
 pub(crate) fn undo_edit(state: &AppState, _body: &[u8]) -> (Value, StatusCode) {
-    let (restored, deleted, conflicts) = match state.cow.lock() {
-        Ok(mut store) => cow_restore(state, &mut store.previous),
-        Err(_) => (Vec::new(), Vec::new(), vec![String::from("the CoW buffer is poisoned; nothing was touched")]),
+    let (mut previous, poisoned) = match state.cow.lock() {
+        Ok(mut store) => (std::mem::take(&mut store.previous), false),
+        Err(_) => (std::collections::HashMap::new(), true),
+    };
+    let (restored, deleted, conflicts) = if poisoned {
+        (Vec::new(), Vec::new(), vec![String::from("the CoW buffer is poisoned; nothing was touched")])
+    } else {
+        cow_restore(state, &mut previous)
     };
     for shown in restored.iter().chain(deleted.iter()) {
         let bare = shown.split(" (").next().unwrap_or(shown);
@@ -2544,6 +2553,8 @@ pub(crate) async fn tools_execute(state: &Arc<AppState>, body: &[u8]) -> (Value,
             if verification {
                 super::prompt::note_generation_priority(&state_for_task);
             }
+            let stdout_tail = last_n_lines(&read_tool_file(&out_path), JOB_POLL_TAIL_LINES);
+            let stderr_tail = last_n_lines(&read_tool_file(&err_path), JOB_POLL_TAIL_LINES);
             let leftover_job = {
                 let mut map = tools_jobs.lock().unwrap_or_else(|p| p.into_inner());
                 match map.get_mut(&job_id_for_task) {
@@ -2553,8 +2564,8 @@ pub(crate) async fn tools_execute(state: &Arc<AppState>, body: &[u8]) -> (Value,
                             job.status = status;
                             job.reason = reason;
                             job.duration_ms = duration_ms;
-                            job.stdout_tail = last_n_lines(&read_tool_file(&out_path), JOB_POLL_TAIL_LINES);
-                            job.stderr_tail = last_n_lines(&read_tool_file(&err_path), JOB_POLL_TAIL_LINES);
+                            job.stdout_tail = stdout_tail;
+                            job.stderr_tail = stderr_tail;
                         }
                         job.job.take()
                     }
@@ -2656,6 +2667,8 @@ pub(crate) async fn tools_execute(state: &Arc<AppState>, body: &[u8]) -> (Value,
             if verification {
                 super::prompt::note_generation_priority(&state_for_task);
             }
+            let stdout_tail = last_n_lines(&read_tool_file(&out_path), JOB_POLL_TAIL_LINES);
+            let stderr_tail = last_n_lines(&read_tool_file(&err_path), JOB_POLL_TAIL_LINES);
             {
                 let mut map = tools_jobs.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(job) = map.get_mut(&job_id_for_task) {
@@ -2664,8 +2677,8 @@ pub(crate) async fn tools_execute(state: &Arc<AppState>, body: &[u8]) -> (Value,
                         job.status = status;
                         job.reason = reason;
                         job.duration_ms = duration_ms;
-                        job.stdout_tail = last_n_lines(&read_tool_file(&out_path), JOB_POLL_TAIL_LINES);
-                        job.stderr_tail = last_n_lines(&read_tool_file(&err_path), JOB_POLL_TAIL_LINES);
+                        job.stdout_tail = stdout_tail;
+                        job.stderr_tail = stderr_tail;
                     }
                 }
             }
@@ -2846,44 +2859,45 @@ pub(crate) async fn tools_job_poll(state: &Arc<AppState>, body: &[u8]) -> (Value
             StatusCode::BAD_REQUEST,
         );
     }
-    let mut map = state.tools_jobs.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(job) = map.get(&job_id) else {
-        return (
-            serde_json::json!({
-                "exit_code": -1,
-                "status": "error",
-                "reason": format!("no background job named {job_id}; it settled and was reaped, or the id was mistyped"),
-                "runner": "native",
-            }),
-            StatusCode::BAD_REQUEST,
-        );
+    let (mut answer, running, out_path, err_path) = {
+        let map = state.tools_jobs.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(job) = map.get(&job_id) else {
+            return (
+                serde_json::json!({
+                    "exit_code": -1,
+                    "status": "error",
+                    "reason": format!("no background job named {job_id}; it settled and was reaped, or the id was mistyped"),
+                    "runner": "native",
+                }),
+                StatusCode::BAD_REQUEST,
+            );
+        };
+        let running = job.status == "running";
+        let elapsed_ms = job.started.elapsed().as_millis() as u64;
+        let answer = serde_json::json!({
+            "exit_code": job.exit_code,
+            "stdout": job.stdout_tail.clone(),
+            "stderr": job.stderr_tail.clone(),
+            "duration_ms": if running { elapsed_ms } else { job.duration_ms },
+            "status": job.status.clone(),
+            "command": job.command.clone(),
+            "cwd": job.cwd.to_string_lossy(),
+            "reason": job.reason.clone(),
+            "runner": "native",
+            "timeout_sec": job.timeout_sec,
+            "job_id": job.id.clone(),
+        });
+        (answer, running, job.out_path.clone(), job.err_path.clone())
     };
-    // A running job reads the live tail from disk; a settled job carries its tail in the record.
-    let (stdout_tail, stderr_tail) = if job.status == "running" {
-        (
-            last_n_lines(&read_tool_file(&job.out_path), JOB_POLL_TAIL_LINES),
-            last_n_lines(&read_tool_file(&job.err_path), JOB_POLL_TAIL_LINES),
-        )
+    // Capture reads happen after the map guard is gone. A slow filesystem cannot block job_kill,
+    // job completion, or another poll while this request is waiting for disk.
+    if running {
+        answer["stdout"] = Value::String(last_n_lines(&read_tool_file(&out_path), JOB_POLL_TAIL_LINES));
+        answer["stderr"] = Value::String(last_n_lines(&read_tool_file(&err_path), JOB_POLL_TAIL_LINES));
     } else {
-        (job.stdout_tail.clone(), job.stderr_tail.clone())
-    };
-    let elapsed_ms = job.started.elapsed().as_millis() as u64;
-    let answer = serde_json::json!({
-        "exit_code": job.exit_code,
-        "stdout": stdout_tail,
-        "stderr": stderr_tail,
-        "duration_ms": if job.status == "running" { elapsed_ms } else { job.duration_ms },
-        "status": job.status,
-        "command": job.command,
-        "cwd": job.cwd.to_string_lossy(),
-        "reason": job.reason,
-        "runner": "native",
-        "timeout_sec": job.timeout_sec,
-        "job_id": job.id,
-    });
-    // A settled job has served its last poll; drop it from the map so a long session does not
-    // accumulate finished records (the waiting task already cleaned the capture files).
-    if job.status != "running" {
+        // A settled job has served its last poll; drop it from the map so a long session does not
+        // accumulate finished records (the waiting task already cleaned the capture files).
+        let mut map = state.tools_jobs.lock().unwrap_or_else(|p| p.into_inner());
         map.remove(&job_id);
     }
     (answer, StatusCode::OK)

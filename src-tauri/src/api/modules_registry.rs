@@ -203,10 +203,8 @@ pub(crate) fn load(data_dir: &Path) -> Result<Registry, String> {
     }
 }
 
-static REGISTRY_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Atomic temp-and-rename persistence. Every writer uses a unique sibling temporary file, syncs it,
-/// and retries only the transient Windows sharing errors during the bounded rename window.
+/// Atomic temp-and-rename persistence. Every writer uses the shared unique sibling temporary file,
+/// syncs it, rejects reparse targets, and retries transient Windows sharing errors.
 #[cfg(test)]
 pub(crate) fn save(data_dir: &Path, registry: &Registry) -> Result<(), String> {
     let _guard = REGISTRY_WRITE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -216,34 +214,10 @@ pub(crate) fn save(data_dir: &Path, registry: &Registry) -> Result<(), String> {
 fn save_inner(data_dir: &Path, registry: &Registry) -> Result<(), String> {
     std::fs::create_dir_all(data_dir).map_err(|err| format!("the data folder could not be created: {err}"))?;
     let path = state_path(data_dir);
-    let serial = REGISTRY_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temp = data_dir.join(format!("{MODULES_STATE_FILE}.{}.{serial}.tmp", std::process::id()));
-    let written = std::fs::File::create(&temp).and_then(|mut file| {
-        serde_json::to_writer_pretty(&mut file, registry).map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err))?;
-        file.sync_all()
-    });
-    if let Err(err) = written {
-        let _ = std::fs::remove_file(&temp);
-        return Err(format!("the module registry could not be written: {err}"));
-    }
-    rename_with_retry(&temp, &path)
-}
-
-fn rename_with_retry(temp: &Path, path: &Path) -> Result<(), String> {
-    for attempt in 0..5u32 {
-        match std::fs::rename(temp, path) {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                let transient_windows = cfg!(target_os = "windows") && matches!(err.raw_os_error(), Some(5) | Some(32));
-                if !transient_windows || attempt == 4 {
-                    let _ = std::fs::remove_file(temp);
-                    return Err(format!("the module registry could not be stored: {err}"));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1) as u64));
-            }
-        }
-    }
-    Err(String::from("the module registry rename retry window ended"))
+    let text = serde_json::to_string_pretty(registry)
+        .map_err(|err| format!("the module registry could not be written: {err}"))?;
+    crate::compat::atomic_write_file(&path, &text)
+        .map_err(|why| format!("the module registry could not be stored: {why}"))
 }
 
 pub(crate) fn record(data_dir: &Path, id: &str) -> Result<Option<ModuleRecord>, String> {

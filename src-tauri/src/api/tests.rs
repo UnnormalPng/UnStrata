@@ -5291,7 +5291,7 @@ fn reply_parts(reply: &compat::Reply) -> (serde_json::Value, StatusCode) {
         let dir = std::env::temp_dir().join(format!("unstrata-v2-trail-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp folder");
         let state = crate::AppState::new(dir.clone(), dir.join("data"));
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(crate::api::audit::AUDIT_QUEUE_CAPACITY);
         state.audit.attach(tx);
 
         let file = dir.join("note.txt");

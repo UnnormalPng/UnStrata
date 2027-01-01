@@ -19,7 +19,6 @@
 use super::*;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::io::Write as _;
 
 /// The folder beside the app that holds one subfolder per tool.
 pub(crate) const MODULAR_TOOLS_FOLDER: &str = "tools";
@@ -477,19 +476,10 @@ fn write_state_list(data_dir: &Path, key: &str, list: &[String]) -> Result<(), S
     sorted.dedup();
     kept.insert(key.to_string(), Value::Array(sorted.iter().map(|entry| Value::String(entry.clone())).collect()));
     let value = Value::Object(kept);
-    let temp = path.with_extension("json.tmp");
-    let written = std::fs::File::create(&temp).and_then(|mut file| {
-        serde_json::to_writer_pretty(&mut file, &value).map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err))?;
-        file.flush()?;
-        Ok(())
-    });
-    match written {
-        Ok(()) => std::fs::rename(&temp, &path).map_err(|err| format!("the switch could not be stored: {err}")),
-        Err(err) => {
-            let _ = std::fs::remove_file(&temp);
-            Err(format!("the switch could not be written: {err}"))
-        }
-    }
+    let text = serde_json::to_string_pretty(&value)
+        .map_err(|err| format!("the switch could not be written: {err}"))?;
+    crate::compat::atomic_write_file(&path, &text)
+        .map_err(|why| format!("the switch could not be stored: {why}"))
 }
 
 /// Record the approval a manifest asked for, or take it back. Refused for a tool that never asked, so
@@ -1376,7 +1366,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_http_redirect_is_returned_without_a_second_request() {
-        use std::io::Read as _;
+        use std::io::{Read as _, Write as _};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 

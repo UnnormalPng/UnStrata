@@ -25,7 +25,6 @@ use super::{boxed, fallback_error, json, security_headers, BoxBody, BufBody, Res
 use crate::AppState;
 use hyper::body::Bytes;
 use serde_json::json;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The largest file this door will hold. A variable family with a wide axis runs to about a megabyte;
@@ -147,20 +146,8 @@ fn font_mime(ext: &str) -> &'static str {
 /// door writes its own bytes and keeps the same promise: a half-written file is never readable under
 /// the real name, and a failed replace leaves the previous face in place rather than removing it.
 fn write_font_bytes(target: &Path, body: &[u8]) -> std::io::Result<()> {
-    let temp = target.with_extension("part");
-    {
-        let mut file = std::fs::File::create(&temp)?;
-        file.write_all(body)?;
-        file.flush()?;
-        let _ = file.sync_all();
-    }
-    match std::fs::rename(&temp, target) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            let _ = std::fs::remove_file(&temp);
-            Err(err)
-        }
-    }
+    crate::compat::atomic_write_bytes(target, body)
+        .map_err(|why| std::io::Error::new(std::io::ErrorKind::Other, why))
 }
 
 /// `POST /api/fonts/import?name=<file name>` with the file's bytes as the body.

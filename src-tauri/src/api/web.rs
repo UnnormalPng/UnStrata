@@ -1351,12 +1351,8 @@ pub(crate) fn cache_write(dir: &Path, key: &str, payload: &Value) -> std::io::Re
     });
     let text = envelope.to_string();
     let final_path = dir.join(format!("{key}.json"));
-    let temp_path = dir.join(format!(".tmp-{key}.part"));
-    std::fs::write(&temp_path, text.as_bytes())?;
-    if final_path.exists() {
-        let _ = std::fs::remove_file(&final_path);
-    }
-    std::fs::rename(&temp_path, &final_path)?;
+    crate::compat::atomic_write_bytes(&final_path, text.as_bytes())
+        .map_err(|why| std::io::Error::new(std::io::ErrorKind::Other, why))?;
     cache_prune(dir);
     Ok(())
 }

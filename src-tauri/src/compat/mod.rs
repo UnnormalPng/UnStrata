@@ -22,6 +22,7 @@ mod fonts;
 mod prefs;
 mod storage;
 mod session_keep;
+pub(crate) use session_keep::create_unique_temp_file;
 mod telemetry;
 mod themes;
 // The settings the window paints live in one file on disk; the prompt pass reads them back through this

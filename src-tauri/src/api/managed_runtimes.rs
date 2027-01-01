@@ -294,7 +294,7 @@ fn validate_download_url(raw: &str) -> Result<(), String> {
 
 /// Download with no redirect following and a hard byte ceiling. Loopback is allowed only for an
 /// explicit literal-loopback test/source URL; public names still use the existing DNS SSRF guard.
-fn download_to_file(request: &InstallRequest, destination: &Path) -> Result<(), String> {
+fn download_to_file(request: &InstallRequest, root: &Path) -> Result<PathBuf, String> {
     validate_download_url(&request.url)?;
     let loopback = super::modular_tools::loopback_url(&request.url);
     let mut builder = reqwest::blocking::Client::builder()
@@ -315,22 +315,32 @@ fn download_to_file(request: &InstallRequest, destination: &Path) -> Result<(), 
     if response.content_length().map(|length| length > request.size).unwrap_or(false) {
         return Err(String::from("the runtime download declares more bytes than the pinned size"));
     }
-    let mut file = std::fs::File::create(destination).map_err(|err| format!("the runtime staging file could not be created: {err}"))?;
-    let mut total = 0u64;
-    let mut buffer = vec![0u8; 64 * 1024];
-    loop {
-        let read = response.read(&mut buffer).map_err(|err| format!("the runtime download stream failed: {err}"))?;
-        if read == 0 {
-            break;
+    let (destination, mut file) = crate::compat::create_unique_temp_file(root, ".download")
+        .map_err(|err| format!("the runtime staging file could not be created: {err}"))?;
+    let result = (|| -> Result<(), String> {
+        let mut total = 0u64;
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let read = response.read(&mut buffer).map_err(|err| format!("the runtime download stream failed: {err}"))?;
+            if read == 0 {
+                break;
+            }
+            total += read as u64;
+            if total > request.size {
+                return Err(String::from("the runtime download exceeded the pinned size"));
+            }
+            file.write_all(&buffer[..read]).map_err(|err| format!("the runtime staging file could not be written: {err}"))?;
         }
-        total += read as u64;
-        if total > request.size {
-            return Err(String::from("the runtime download exceeded the pinned size"));
-        }
-        file.write_all(&buffer[..read]).map_err(|err| format!("the runtime staging file could not be written: {err}"))?;
+        file.flush().map_err(|err| format!("the runtime staging file could not be flushed: {err}"))?;
+        file.sync_all().map_err(|err| format!("the runtime staging file could not be synced: {err}"))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&destination);
+        return Err(err);
     }
-    file.flush().map_err(|err| format!("the runtime staging file could not be flushed: {err}"))?;
-    Ok(())
+    Ok(destination)
 }
 
 fn staging_dir(data_dir: &Path, id: &str) -> PathBuf {
@@ -353,8 +363,14 @@ pub(crate) fn install_runtime_bytes(data_dir: &Path, request: &InstallRequest, b
     let root = data_dir.join(RUNTIMES_FOLDER);
     std::fs::create_dir_all(&root).map_err(|err| format!("the runtime root could not be created: {err}"))?;
     crate::download::reject_download_reparse_components(&root)?;
-    let stage = root.join(format!(".download-{}-{}.tmp", std::process::id(), STAGING_COUNTER.fetch_add(1, Ordering::SeqCst)));
-    std::fs::write(&stage, bytes).map_err(|err| format!("the runtime bytes could not be staged: {err}"))?;
+    let (stage, mut file) = crate::compat::create_unique_temp_file(&root, ".download")
+        .map_err(|err| format!("the runtime bytes could not be staged: {err}"))?;
+    let write_result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&stage);
+        return Err(format!("the runtime bytes could not be staged: {err}"));
+    }
     let result = install_runtime_file(data_dir, &request, &stage);
     let _ = std::fs::remove_file(&stage);
     result
@@ -400,7 +416,8 @@ fn install_runtime_file(data_dir: &Path, request: &InstallRequest, stage: &Path)
             verified: true,
         };
         let provenance_value = serde_json::to_value(&provenance).map_err(|err| err.to_string())?;
-        std::fs::write(staging.join("runtime.json"), serde_json::to_vec_pretty(&provenance_value).map_err(|err| err.to_string())?)
+        let provenance_bytes = serde_json::to_vec_pretty(&provenance_value).map_err(|err| err.to_string())?;
+        crate::compat::atomic_write_bytes(&staging.join("runtime.json"), &provenance_bytes)
             .map_err(|err| format!("the runtime provenance could not be written: {err}"))?;
         let final_parent = final_dir.parent().ok_or_else(|| String::from("the runtime version has no parent folder"))?;
         std::fs::create_dir_all(final_parent).map_err(|err| format!("the runtime parent could not be created: {err}"))?;
@@ -460,9 +477,11 @@ pub(crate) async fn install_route(data_dir: &Path, body: &[u8]) -> (Value, Statu
             return Err(format!("the runtime root could not be created: {err}"));
         }
         crate::download::reject_download_reparse_components(&root)?;
-        let stage = root.join(format!(".download-{}-{}.tmp", std::process::id(), STAGING_COUNTER.fetch_add(1, Ordering::SeqCst)));
-        let result = download_to_file(&request, &stage).and_then(|_| install_runtime_file(&owned, &request, &stage));
-        let _ = std::fs::remove_file(&stage);
+        let result = download_to_file(&request, &root).and_then(|stage| {
+            let result = install_runtime_file(&owned, &request, &stage);
+            let _ = std::fs::remove_file(&stage);
+            result
+        });
         result
     }).await {
         Ok(Ok(value)) => (value, StatusCode::OK),

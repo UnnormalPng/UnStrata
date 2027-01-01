@@ -2,9 +2,10 @@
 //! call is written as one JSON line into `Release\data\logs\audit.jsonl`.
 //!
 //! Two rules this module exists to hold:
-//!   * **It never blocks a reply.** The caller pushes a line into an unbounded channel and returns;
-//!     the writer runs on its own blocking thread. A disk that is slow, a file another process has
-//!     locked, or a folder that does not exist yet cannot delay a chat frame.
+//!   * **It never blocks a reply.** The caller tries to push a line into a bounded channel and returns;
+//!     the writer runs on its own blocking thread. A full queue drops the new line instead of growing
+//!     without limit. A disk that is slow, a file another process has locked, or a folder that does
+//!     not exist yet cannot delay a chat frame.
 //!   * **It never carries a secret.** Keys, bearer tokens and provider credentials are masked before
 //!     the line is built, so the log can be read back by the agent without handing anyone a key.
 //!
@@ -310,12 +311,16 @@ pub fn trail_line(kind: &str, detail: &Value, at_ms: u64) -> String {
     format!("{{\"ts\":{at_ms},\"kind\":\"{kind}\",\"detail\":{trimmed}}}\n")
 }
 
+/// Maximum events waiting for the writer. A full queue drops the new trail line rather than letting
+/// an unbounded backlog consume memory; chat replies never wait for the disk.
+pub const AUDIT_QUEUE_CAPACITY: usize = 256;
+
 /// The sender side, held by `AppState`. `record` before the writer task is attached is a no-op, so a
 /// unit test that builds an `AppState` never needs a runtime. `done` is set by the writer loop the
 /// moment it has drained the channel and closed its handle; `flush` waits on it so a real exit does
 /// not leave queued lines behind in the process's memory.
 pub struct Audit {
-    sender: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    sender: Mutex<Option<mpsc::Sender<String>>>,
     done: Arc<AtomicBool>,
 }
 
@@ -329,7 +334,7 @@ impl Audit {
 
     /// Hand the writer task's receiver end to this handle. Called once, from `serve()`. The completion
     /// flag is reset so a fresh writer loop starts from "not done".
-    pub fn attach(&self, sender: mpsc::UnboundedSender<String>) -> bool {
+    pub fn attach(&self, sender: mpsc::Sender<String>) -> bool {
         self.done.store(false, Ordering::Relaxed);
         if let Ok(mut slot) = self.sender.lock() {
             *slot = Some(sender);
@@ -348,7 +353,7 @@ impl Audit {
         let Some(sender) = slot.as_ref() else {
             return false;
         };
-        sender.send(text).is_ok()
+        sender.try_send(text).is_ok()
     }
 
     /// Drain the writer queue and wait for the last queued line to reach disk before returning. The
@@ -415,7 +420,7 @@ pub fn append_now(path: &Path, line: &str) -> bool {
 /// lock never occupies a tokio worker. The folder is created here, not at startup: `Release\data\logs`
 /// does not exist in a fresh release, and creating it must not fail the app. When the channel closes,
 /// `done` is set so a `flush` waiting for the drain can return.
-pub fn writer_loop(mut rx: mpsc::UnboundedReceiver<String>, path: PathBuf, done: Arc<AtomicBool>) {
+pub fn writer_loop(mut rx: mpsc::Receiver<String>, path: PathBuf, done: Arc<AtomicBool>) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -491,11 +496,23 @@ mod unit {
     fn a_record_before_the_writer_is_attached_is_a_no_op() {
         let audit = Audit::new();
         assert!(!audit.record("tool", &serde_json::json!({ "command": "dir" }), 1), "nothing is attached yet");
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = mpsc::channel::<String>(AUDIT_QUEUE_CAPACITY);
         assert!(audit.attach(tx), "the writer end is installed");
         assert!(audit.record("tool", &serde_json::json!({ "command": "dir" }), 7), "the line is queued");
         let queued = rx.blocking_recv().expect("a queued line");
         assert!(queued.contains("\"kind\":\"tool\""), "the queued line names the event");
+    }
+
+    #[test]
+    fn a_full_audit_queue_drops_the_new_line_without_blocking() {
+        let audit = Audit::new();
+        let (tx, mut rx) = mpsc::channel::<String>(1);
+        assert!(audit.attach(tx), "the bounded writer end is installed");
+        assert!(audit.record("tool", &serde_json::json!({ "command": "first" }), 1), "the first line fits");
+        assert!(!audit.record("tool", &serde_json::json!({ "command": "second" }), 2), "a full queue drops instead of waiting");
+        let queued = rx.try_recv().expect("the first line is queued");
+        assert!(queued.contains("first"), "the retained line is the first one");
+        assert!(rx.try_recv().is_err(), "no second line was queued");
     }
 
     #[test]
