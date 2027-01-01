@@ -287,9 +287,8 @@ pub(crate) fn pick_asset(assets: &[Asset], channel: &str) -> Option<Asset> {
 
 /// Whether the large cudart archive may be skipped: only when BOTH its SHA-256 and its CUDA SDK
 /// version are published and match the target. A missing digest on either side is NOT a match - the
-/// skip needs positive evidence that this exact archive was verified, and a release that publishes no
-/// digests at all (which is every GitHub release, since the API names none for release assets) can
-/// never earn one, so the cudart bundle is always fetched. That is the whole point: the CUDA runtime
+/// skip needs positive evidence that this exact archive was verified, and a response that publishes no
+/// digests at all can never earn one, so the cudart bundle is always fetched. That is the whole point: the CUDA runtime
 /// DLLs must sit beside llama-server.exe or the smoke check dies on a missing DLL.
 pub(crate) fn cudart_should_skip(
     cudart_sha: &str,
@@ -632,7 +631,12 @@ pub(crate) fn parse_release_assets(body: &Value) -> Vec<Asset> {
         for item in list {
             let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
             let size = item.get("size").and_then(Value::as_u64).unwrap_or(0);
-            let sha256 = item.get("sha256").and_then(Value::as_str).map(String::from);
+            let sha256 = item.get("digest").and_then(Value::as_str)
+                .or_else(|| item.get("sha256").and_then(Value::as_str))
+                .map(|value| {
+                    let value = value.trim();
+                    value.strip_prefix("sha256:").unwrap_or(value).to_ascii_lowercase()
+                });
             let url = item.get("browser_download_url").and_then(Value::as_str).unwrap_or("").to_string();
             assets.push(Asset { name, size, sha256, url });
         }
@@ -1277,12 +1281,10 @@ pub(crate) fn paired_cudart<'a>(assets: &'a [Asset], main_name: &str) -> Option<
 }
 
 /// The SHA-256 to enforce for one asset: the release's own digest when published, otherwise a
-/// `.sha256` sidecar asset when one is published beside it, otherwise `None`. Stage 5A removed the
-/// Legacy-era branch that refused a missing digest outright: GitHub's release API publishes no
-/// checksums for release assets and no llama.cpp build ships a sidecar, so that branch blocked every
-/// channel install on every machine. A download with no published digest is still fully guarded -
-/// the exact byte count is enforced, the archive must extract, and the smoke check must pass - and
-/// the install response says which of the two guards carried the verification.
+/// `.sha256` sidecar asset when one is published beside it, otherwise `None`. Current GitHub responses
+/// use `digest: "sha256:..."`; parse_release_assets normalizes that field and accepts the older
+/// `sha256` spelling too. A response with neither form returns None, and callers that require an
+/// authenticated download refuse it rather than weakening the verification boundary.
 pub(crate) fn resolve_digest(assets: &[Asset], asset: &Asset) -> Result<Option<String>, String> {
     if let Some(digest) = asset.sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(Some(digest.to_ascii_lowercase()));
@@ -1325,8 +1327,8 @@ fn fetch_sidecar_digest(sidecar: &Asset) -> Result<String, String> {
 /// the paired cudart bundle path for the CUDA channel, and whether the release published a SHA-256
 /// for the main archive (the install response reports which guard carried the verification). The
 /// cudart is skipped only when both its hash and CUDA SDK version are published and match the
-/// target; with no digests published - every GitHub release - it is always fetched, so the CUDA
-/// runtime DLLs land beside the server binary.
+/// target; when a response publishes no digest it is always fetched, so the CUDA runtime DLLs land
+/// beside the server binary.
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn download_channel_assets(channel: &str, dest_dir: &Path) -> Result<(std::path::PathBuf, Option<std::path::PathBuf>, bool), String> {
@@ -1739,10 +1741,8 @@ mod tests {
         assert!(!cudart_should_skip("", "", "", ""), "nothing published at all never skips");
     }
 
-    /// Stage 5A: a missing published digest is never a refusal. The Legacy-era branch refused every
-    /// install whose release named no SHA-256, and GitHub names none for release assets, so the gate
-    /// blocked every channel install on every machine. The digest door now answers `None` and the
-    /// install proceeds under the byte count, the extraction and the smoke check.
+    /// An older or synthetic response with no digest and no sidecar answers `None`; current GitHub
+    /// responses instead carry the `digest` field covered by the parser regression above.
     #[test]
     fn an_unpublished_digest_is_none_not_a_refusal() {
         let assets = vec![
@@ -2261,6 +2261,20 @@ mod tests {
         assert_eq!(fresh["phase"].as_str(), Some("starting"));
         assert_eq!(fresh["error"].as_str(), Some(""), "a clean start carries no error text");
         assert_eq!(fresh["received"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn parse_release_assets_reads_github_digest_field() {
+        let body = serde_json::json!({
+            "assets": [{
+                "name": "llama.zip",
+                "size": 100,
+                "digest": "sha256:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
+                "browser_download_url": "https://x/1"
+            }]
+        });
+        let assets = parse_release_assets(&body);
+        assert_eq!(assets[0].sha256.as_deref(), Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
     }
 
     #[test]
