@@ -292,9 +292,12 @@ fn run_benchmark(letter: &str) -> Result<Value, String> {
         return Err("the read phase failed".to_string());
     }
 
-    // The temp file is gone before the answer is built.
-    guard.removed = true;
-    let _ = std::fs::remove_file(&path);
+    // Do not report a clean benchmark while leaving its 32 MiB scratch file behind. If deletion is
+    // refused, the guard remains armed so Drop can retry instead of silently losing the cleanup.
+    match std::fs::remove_file(&path) {
+        Ok(()) => guard.removed = true,
+        Err(err) => return Err(format!("the benchmark temp file could not be removed: {err}")),
+    }
 
     let elapsed_ms = elapsed.as_millis();
     let read_mibps = if elapsed_ms > 0 {

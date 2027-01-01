@@ -4744,16 +4744,7 @@ fn save_cli_prefs(path: &Path, prefs: &CliPrefs) {
         "last_model": prefs.last_model,
     });
     if let Ok(text) = serde_json::to_string_pretty(&obj) {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, &text).is_ok() {
-            if std::fs::rename(&tmp, path).is_err() {
-                let _ = std::fs::remove_file(path);
-                if std::fs::rename(&tmp, path).is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                    let _ = std::fs::write(path, text);
-                }
-            }
-        }
+        let _ = crate::compat::atomic_write_file(path, &text);
     }
 }
 

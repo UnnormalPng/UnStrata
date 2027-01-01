@@ -1098,6 +1098,9 @@ fn free_webview_profile(profile: &Path, data_dir: &Path) -> Vec<String> {
 
 pub fn log(data_dir: &Path, line: &str) {
     let path = data_dir.join("unstrata.log");
+    if crate::path_gate::path_has_reparse_point(&path, true) {
+        return;
+    }
     const CAP: u64 = 200_000;
     const KEEP: usize = 150_000;
     let len = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
@@ -1113,10 +1116,13 @@ pub fn log(data_dir: &Path, line: &str) {
                         start += 1;
                     }
                     let kept = String::from_utf8_lossy(&bytes[start..]).to_string();
-                    let _ = std::fs::write(&path, kept);
+                    let _ = crate::compat::atomic_write_file(&path, &kept);
                 }
             }
         }
+    }
+    if crate::path_gate::path_has_reparse_point(&path, true) {
+        return;
     }
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(file, "{line}");
@@ -1414,7 +1420,11 @@ pub fn run_app() -> std::process::ExitCode {
         // The crash file sits beside the executable, in this app's own data folder. A second panic
         // is appended, never overwritten, so a run that panicked several times keeps every trace.
         let crash_dir = panic_dir.clone();
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(crash_dir.join("crash.log")) {
+        let crash_path = crash_dir.join("crash.log");
+        if crate::path_gate::path_has_reparse_point(&crash_path, true) {
+            return;
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(crash_path) {
             use std::io::Write;
             let _ = file.write_all(log_line.as_bytes());
         }

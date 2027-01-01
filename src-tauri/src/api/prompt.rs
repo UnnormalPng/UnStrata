@@ -16,8 +16,17 @@ pub(crate) fn seed_system_directive(path: &Path, default: &str) -> String {
     use std::io::Write;
     // Serialize directive readers and seed writers so no caller can observe a partial new file.
     let _guard = DIRECTIVE_SEED_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    if crate::path_gate::path_has_reparse_point(path, true) {
+        return default.to_string();
+    }
     if let Some(parent) = path.parent() {
+        if crate::path_gate::path_has_reparse_point(parent, true) {
+            return default.to_string();
+        }
         let _ = std::fs::create_dir_all(parent);
+        if crate::path_gate::path_has_reparse_point(parent, false) {
+            return default.to_string();
+        }
     }
     let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(file) => file,
@@ -34,6 +43,9 @@ pub(crate) fn seed_system_directive(path: &Path, default: &str) -> String {
         return default.to_string();
     }
     drop(file);
+    if crate::path_gate::path_has_reparse_point(path, false) {
+        return default.to_string();
+    }
     std::fs::read_to_string(path).unwrap_or_else(|_| default.to_string())
 }
 
@@ -41,8 +53,10 @@ pub(crate) fn system_directive(state: &AppState) -> String {
     let path = state.data_dir.join(SYSTEM_DIRECTIVE_FILE);
     {
         let _guard = DIRECTIVE_SEED_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        if let Ok(existing) = std::fs::read_to_string(&path) {
-            return existing;
+        if !crate::path_gate::path_has_reparse_point(&path, true) {
+            if let Ok(existing) = std::fs::read_to_string(&path) {
+                return existing;
+            }
         }
     }
     let mut result: Option<String> = None;

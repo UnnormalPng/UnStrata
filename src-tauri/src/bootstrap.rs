@@ -80,8 +80,14 @@ fn staging_name(kind: &str, tool: &BootstrapTool) -> std::path::PathBuf {
 /// disk and is pinned by the offline tests; the download itself lives in `install_bootstrap_tool`.
 /// The verifier is file-based (it streams), so the small archive is staged to a temp file first.
 pub(crate) fn install_bootstrap_bytes(exe_dir: &Path, tool: &BootstrapTool, bytes: &[u8]) -> Result<Value, String> {
-    let stage_zip = staging_name("dl", tool);
-    std::fs::write(&stage_zip, bytes).map_err(|e| format!("cannot stage {}: {e}", stage_zip.display()))?;
+    let (stage_zip, mut file) = crate::compat::create_unique_temp_file(&std::env::temp_dir(), "unstrata_bootstrap_dl")
+        .map_err(|e| format!("cannot stage the bootstrap download: {e}"))?;
+    let write_result = std::io::Write::write_all(&mut file, bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&stage_zip);
+        return Err(format!("cannot stage {}: {err}", stage_zip.display()));
+    }
     let outcome = install_bootstrap_staged(exe_dir, tool, &stage_zip);
     let _ = std::fs::remove_file(&stage_zip);
     outcome
@@ -90,11 +96,16 @@ pub(crate) fn install_bootstrap_bytes(exe_dir: &Path, tool: &BootstrapTool, byte
 fn install_bootstrap_staged(exe_dir: &Path, tool: &BootstrapTool, stage_zip: &Path) -> Result<Value, String> {
     // The two independent checks before any byte may reach the release folder.
     validate_download_file(stage_zip, tool.size, &tool.sha256).map_err(|e| format!("verification failed: {e}"))?;
+    if tool.targets.is_empty() {
+        return Err(format!("bootstrap tool {} declares no targets", tool.name));
+    }
     let dir = exe_dir.join(&tool.dir);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     if tool.is_zip {
         let staging = staging_name("staging", tool);
-        std::fs::remove_dir_all(&staging).ok();
+        if crate::path_gate::path_has_reparse_point(&staging, true) {
+            return Err(format!("the bootstrap staging path is a reparse point: {}", staging.display()));
+        }
+        std::fs::create_dir(&staging).map_err(|e| format!("cannot create {}: {e}", staging.display()))?;
         let install_res = (|| -> Result<(), String> {
             let entries = extract_zip_to_dir(stage_zip, &staging).map_err(|e| format!("extract failed: {e}"))?;
             for target in tool.targets.iter() {
@@ -104,15 +115,24 @@ fn install_bootstrap_staged(exe_dir: &Path, tool: &BootstrapTool, stage_zip: &Pa
                     return Err(format!("the archive does not contain {}", target));
                 };
                 let src = staging.join(found);
-                std::fs::copy(&src, dir.join(target)).map_err(|e| format!("cannot install {}: {e}", target))?;
+                let destination = dir.join(target);
+                crate::download::prepare_download_target(exe_dir, &destination, true)
+                    .map_err(|e| format!("cannot install {}: {e}", target))?;
+                std::fs::copy(&src, &destination).map_err(|e| format!("cannot install {}: {e}", target))?;
             }
             Ok(())
         })();
-        std::fs::remove_dir_all(&staging).ok();
+        if crate::download::reject_download_reparse_components(&staging).is_ok() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
         install_res?;
     } else {
-        std::fs::copy(stage_zip, dir.join(&tool.targets[0]))
-            .map_err(|e| format!("cannot install {}: {e}", tool.targets[0]))?;
+        let target = &tool.targets[0];
+        let destination = dir.join(target);
+        crate::download::prepare_download_target(exe_dir, &destination, true)
+            .map_err(|e| format!("cannot install {}: {e}", target))?;
+        std::fs::copy(stage_zip, &destination)
+            .map_err(|e| format!("cannot install {}: {e}", target))?;
     }
     Ok(serde_json::json!({
         "ok": true,

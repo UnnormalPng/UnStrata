@@ -26,6 +26,7 @@
 
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// The repository the manifest and the files are read from. A policy constant the operator moves with
@@ -215,9 +216,19 @@ pub fn diff_plan(
 
 /// The SHA-256 of one file on disk, lower-case hex, or `None` when the file is not there.
 fn local_sha(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+    if crate::path_gate::path_has_reparse_point(path, true) {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
     let mut stream = crate::engine::moe_plan::Sha256Stream::new();
-    stream.update(&bytes);
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        stream.update(&buffer[..read]);
+    }
     Some(stream.finish_hex())
 }
 
@@ -355,7 +366,7 @@ fn fetch_manifest() -> Result<Value, String> {
 /// One bounded HTTPS download with on-the-fly SHA-256 and a single reused 64 KiB buffer.
 fn download_file_hashed(
     url: &str,
-    dest: &Path,
+    mut file: std::fs::File,
     max_bytes: u64,
     entry_path: &str,
     done: u64,
@@ -375,7 +386,6 @@ fn download_file_hashed(
         }
     }
     let declared = response.content_length().unwrap_or(max_bytes);
-    let mut file = std::fs::File::create(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     crate::net_guards::bounded_io::copy_capped_and_sha256(
         &mut response,
         &mut file,
@@ -404,20 +414,31 @@ pub fn apply(release_root: &Path) -> Result<Value, String> {
     for entry in &entries {
         let rel = Path::new(entry.path.as_str());
         let dest = release_root.join(rel);
+        if let Err(reason) = crate::download::prepare_download_target(release_root, &dest, true) {
+            return Err(format!("{}: {reason}", entry.path));
+        }
         note("working", &entry.path, done, total, 0, 0);
         match entry.action {
             "removed" => {
-                if std::fs::remove_file(&dest).is_ok() {
-                    applied.push(format!("removed {}", entry.path));
+                match std::fs::remove_file(&dest) {
+                    Ok(()) => applied.push(format!("removed {}", entry.path)),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(format!("{}: the removal failed: {err}", entry.path)),
                 }
             }
             _ => {
                 let url = entry.url.clone().unwrap_or_else(|| format!("{base}{}", entry.path));
-                let tmp = with_update_tmp(&dest);
+                let tmp_name = with_update_tmp(&dest)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| String::from("update"));
+                let parent = dest.parent().ok_or_else(|| format!("{}: the destination has no parent", entry.path))?;
+                let (tmp, file) = crate::compat::create_unique_temp_file(parent, &tmp_name)
+                    .map_err(|err| format!("{}: {err}", dest.display()))?;
                 let want = files.get(&entry.path).and_then(|v| v.get("sha256")).and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
                 let want_size = files.get(&entry.path).and_then(|v| v.get("size")).and_then(Value::as_u64).unwrap_or(0);
                 let cap = if want_size > 0 { want_size } else { max_bytes_for_path(&entry.path) };
-                let (actual_size, sha) = match download_file_hashed(&url, &tmp, cap, &entry.path, done, total) {
+                let (actual_size, sha) = match download_file_hashed(&url, file, cap, &entry.path, done, total) {
                     Ok(res) => res,
                     Err(err) => {
                         let _ = std::fs::remove_file(&tmp);
@@ -432,20 +453,23 @@ pub fn apply(release_root: &Path) -> Result<Value, String> {
                     // The running image is never overwritten: the new binary lands as `.new` and the
                     // replacement instance moves it over the old one after this process exits.
                     let new_path = release_root.join(SELF_BINARY).with_extension("exe.new");
-                    std::fs::rename(&tmp, &new_path).map_err(|e| {
+                    if let Err(reason) = crate::download::prepare_download_target(release_root, &new_path, true) {
                         let _ = std::fs::remove_file(&tmp);
-                        format!("{}: {e}", new_path.display())
-                    })?;
+                        return Err(format!("{}: {reason}", new_path.display()));
+                    }
+                    let (rename_result, _) = crate::compat::rename_over(&tmp, &new_path);
+                    if let Err(err) = rename_result {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(format!("{}: {err}", new_path.display()));
+                    }
                     handoff = true;
                     applied.push(format!("staged {SELF_BINARY}.new"));
                 } else {
-                    if let Some(parent) = dest.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    std::fs::rename(&tmp, &dest).map_err(|e| {
+                    let (rename_result, _) = crate::compat::rename_over(&tmp, &dest);
+                    if let Err(err) = rename_result {
                         let _ = std::fs::remove_file(&tmp);
-                        format!("{}: {e}", dest.display())
-                    })?;
+                        return Err(format!("{}: {err}", dest.display()));
+                    }
                     applied.push(format!("updated {}", entry.path));
                 }
             }

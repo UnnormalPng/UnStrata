@@ -3520,6 +3520,9 @@ pub(crate) fn retire_legacy_worker_logs(data_dir: &Path) {
             continue;
         }
         let path = entry.path();
+        if crate::path_gate::path_has_reparse_point(&path, false) {
+            continue;
+        }
         let Ok(file) = std::fs::File::open(&path) else { continue };
         let mut head = Vec::with_capacity(4096);
         let mut limited = std::io::Read::take(file, 4096);
@@ -3528,7 +3531,7 @@ pub(crate) fn retire_legacy_worker_logs(data_dir: &Path) {
         }
         let head_text = String::from_utf8_lossy(&head).to_lowercase();
         if head_text.contains(LEGACY_WORKER_HEADER) {
-            let _ = std::fs::write(&path, b"");
+            let _ = crate::compat::atomic_write_file(&path, "");
         }
     }
 }
