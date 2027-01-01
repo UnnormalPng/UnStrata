@@ -25,7 +25,8 @@ check('A->B->A->B trips as alternating', stuckLoop(['a', 'b', 'a', 'b']) === 'al
 check('a shorter alternation does not trip', stuckLoop(['a', 'b', 'a']) === null);
 check('progress never trips', stuckLoop(['a', 'b', 'c', 'd', 'e']) === null);
 check('A->B->C->B does not trip', stuckLoop(['a', 'b', 'c', 'b']) === null);
-check('the identical law wins over the alternating shape', stuckLoop(['a', 'a', 'a', 'b']) === 'identical' || stuckLoop(['a', 'a', 'a', 'b']) === null, JSON.stringify(stuckLoop(['a', 'a', 'a', 'b'])));
+// The caller checks after each round, so a later progress signature does not retroactively trip.
+check('a later progress round does not retroactively trip', stuckLoop(['a', 'a', 'a', 'b']) === null);
 check('a non-array answers no', stuckLoop(null) === null && stuckLoop('abc') === null);
 
 console.log(failures === 0 ? 'loop breaker: all checks passed' : `loop breaker: ${failures} check(s) failed`);
