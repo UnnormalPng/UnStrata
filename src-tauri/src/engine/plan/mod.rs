@@ -967,7 +967,8 @@ mod fixture_tests {
     /// Qwen4-35B-A3B multi-shard pack, read strictly READ-ONLY (the GGUF header walk and the shard
     /// scan - zero weight bytes), must carry the family contract and name only flags the live
     /// binary's own help page declares. The env names the pack's first shard and its projector;
-    /// when either is not on this disk the test skips cleanly and the suite stays green.
+    /// It is ignored by default so a missing live fixture cannot be mistaken for a passing test.
+    #[ignore = "requires a live engine help page and an optional Qwen4 pack"]
     #[test]
     fn the_real_qwen4_pack_argv_validates_against_the_live_page() {
         let Some(help) = live_help() else { return; };
@@ -1097,9 +1098,10 @@ mod fixture_tests {
         }
     }
 
+    #[ignore = "requires a live engine help page"]
     #[test]
     fn the_fixture_is_a_subset_of_the_live_binary_page_when_it_is_present() {
-        // Clean skip: a machine without the engine package still runs the whole suite.
+        // Ignored by default: a machine without the engine package must not report a false pass.
         let Some(live) = live_help() else {
             return;
         };
