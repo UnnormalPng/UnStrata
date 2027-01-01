@@ -1761,11 +1761,11 @@ pub(crate) fn token_matches(given: &str, expected: &str) -> bool {
     let a = given.as_bytes();
     let b = expected.as_bytes();
     let width = a.len().max(b.len());
-    let mut diff = (a.len() ^ b.len()) as u8;
+    let mut diff = a.len() ^ b.len();
     for index in 0..width {
         let left = a.get(index).copied().unwrap_or(0);
         let right = b.get(index).copied().unwrap_or(0);
-        diff |= left ^ right;
+        diff |= usize::from(left ^ right);
     }
     diff == 0
 }
@@ -8126,6 +8126,14 @@ mod pass9b_tests {
         modular_tools::push_bounded_chunk(&mut data, &mut truncated, b"5", 4);
         assert_eq!(data, b"1234");
         assert!(truncated);
+    }
+
+    #[test]
+    fn token_comparison_preserves_length_difference_beyond_u8() {
+        let expected = String::from("a");
+        let given = format!("a{}", "\0".repeat(256));
+        assert!(!token_matches(&given, &expected), "a 256-byte length difference cannot be truncated to zero");
+        assert!(token_matches("a", "a"));
     }
 
     #[cfg(windows)]
