@@ -971,17 +971,64 @@ fn require_digest(digest: Option<String>, name: &str) -> Result<String, String> 
         .ok_or_else(|| format!("{name} has no published SHA-256; managed installation is refused"))
 }
 
-fn download_managed(data_dir: &Path, id: &str, channel: &str, requested_version: Option<&str>) -> Result<(PathBuf, String, String, Option<PathBuf>), String> {
+fn new_managed_staging(data_dir: &Path, id: &str) -> Result<PathBuf, String> {
+    if !valid_engine_id(id) {
+        return Err(format!("{id} is not a known engine pack slot"));
+    }
+    static STAGING_MARK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = data_dir.join("engines").join(".staging");
+    if crate::path_gate::path_has_reparse_point(&parent, true) {
+        return Err(String::from("the engine staging parent is a reparse point"));
+    }
+    std::fs::create_dir_all(&parent).map_err(|e| format!("cannot create staging parent: {e}"))?;
+    if crate::path_gate::path_has_reparse_point(&parent, false) {
+        return Err(String::from("the engine staging parent is not a regular directory"));
+    }
+    for _ in 0..128 {
+        let mark = STAGING_MARK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let staging = parent.join(format!("{id}-{}-{mark}", std::process::id()));
+        match std::fs::create_dir(&staging) {
+            Ok(()) => {
+                if crate::path_gate::path_has_reparse_point(&staging, false) {
+                    let _ = std::fs::remove_dir(&staging);
+                    return Err(String::from("the new engine staging folder is not a regular directory"));
+                }
+                return Ok(staging);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("cannot create staging folder: {err}")),
+        }
+    }
+    Err(String::from("could not allocate a unique engine staging folder"))
+}
+
+fn remove_managed_staging(path: &Path) {
+    if !crate::path_gate::path_has_reparse_point(path, false) {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+struct ManagedStagingGuard {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Drop for ManagedStagingGuard {
+    fn drop(&mut self) {
+        if !self.keep {
+            remove_managed_staging(&self.path);
+        }
+    }
+}
+
+fn download_managed(data_dir: &Path, id: &str, channel: &str, requested_version: Option<&str>) -> Result<(PathBuf, String, String, Option<PathBuf>, PathBuf), String> {
     let source_name = source_channel(id).ok_or_else(|| format!("{id} is not a managed binary slot"))?;
     let source = updater::channel_source(source_name).ok_or_else(|| format!("{source_name} has no upstream source"))?;
     if !matches!(channel, "stable" | "nightly" | "pinned") {
         return Err(String::from("update channel must be stable, nightly or pinned"));
     }
-    let staging = data_dir.join("engines").join(".staging").join(format!("{id}-{}", std::process::id()));
-    if staging.exists() {
-        std::fs::remove_dir_all(&staging).map_err(|e| format!("cannot clear old staging folder: {e}"))?;
-    }
-    std::fs::create_dir_all(&staging).map_err(|e| format!("cannot create staging folder: {e}"))?;
+    let staging = new_managed_staging(data_dir, id)?;
+    let mut staging_guard = ManagedStagingGuard { path: staging.clone(), keep: false };
     let releases = updater::fetch_release_list(source.repo)?;
     let picked = releases.iter().find(|release| {
         if release.get("draft").and_then(Value::as_bool).unwrap_or(false) { return false; }
@@ -999,7 +1046,7 @@ fn download_managed(data_dir: &Path, id: &str, channel: &str, requested_version:
     let (release, assets, main) = picked;
     let version = release.get("tag_name").and_then(Value::as_str).unwrap_or("").trim().to_string();
     if !valid_version(&version) {
-        std::fs::remove_dir_all(&staging).ok();
+        remove_managed_staging(&staging);
         return Err(String::from("the upstream release tag is not a safe version folder name"));
     }
     let main_digest = require_digest(updater::resolve_digest(&assets, &main)?, &main.name)?;
@@ -1012,7 +1059,8 @@ fn download_managed(data_dir: &Path, id: &str, channel: &str, requested_version:
     } else {
         None
     };
-    Ok((main_path, version, main_digest, cudart_path))
+    staging_guard.keep = true;
+    Ok((main_path, version, main_digest, cudart_path, staging))
 }
 
 fn promote_staged_version(
@@ -1029,7 +1077,13 @@ fn promote_staged_version(
     }
     let final_dir = version_dir(data_dir, id, version);
     let root_raw = engine_dir(data_dir, id);
+    if crate::path_gate::path_has_reparse_point(&root_raw, true) || crate::path_gate::path_has_reparse_point(&final_dir, true) {
+        return Err(String::from("the engine pack destination contains a reparse point"));
+    }
     std::fs::create_dir_all(&root_raw).map_err(|e| format!("cannot create engine pack folder: {e}"))?;
+    if crate::path_gate::path_has_reparse_point(&root_raw, false) {
+        return Err(String::from("the engine pack root is not a regular directory"));
+    }
     let root = root_raw.canonicalize().map_err(|e| format!("cannot resolve engine pack root: {e}"))?;
     // The version is validated as one plain path component, so joining it to the canonical root is
     // both the containment check and the exact promotion destination on Windows verbatim paths.
@@ -1098,10 +1152,16 @@ pub fn install_pack(data_dir: &Path, id: &str, channel: &str, requested_version:
         return select_pack(data_dir, id, Some(&version));
     }
     let _guard = PACK_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let (main_zip, version, archive_sha, cudart_zip) = download_managed(data_dir, id, channel, requested_version)?;
-    let staging = data_dir.join("engines").join(".staging").join(format!("{id}-{}", std::process::id()));
+    let (main_zip, version, archive_sha, cudart_zip, staging) = download_managed(data_dir, id, channel, requested_version)?;
+    let _staging_guard = ManagedStagingGuard { path: staging.clone(), keep: false };
     let version_staging = staging.join(&version);
-    std::fs::create_dir_all(&version_staging).map_err(|e| format!("cannot create version staging folder: {e}"))?;
+    if crate::path_gate::path_has_reparse_point(&version_staging, true) {
+        return Err(String::from("the version staging path is a reparse point"));
+    }
+    std::fs::create_dir(&version_staging).map_err(|e| format!("cannot create version staging folder: {e}"))?;
+    if crate::path_gate::path_has_reparse_point(&version_staging, false) {
+        return Err(String::from("the version staging folder is not a regular directory"));
+    }
     let extracted = updater::extract_zip_to_dir(&main_zip, &version_staging).map_err(|e| format!("engine archive extraction failed: {e}"))?;
     let _ = extracted;
     if let Some(cudart) = cudart_zip.as_deref() {
@@ -1112,13 +1172,13 @@ pub fn install_pack(data_dir: &Path, id: &str, channel: &str, requested_version:
     let binary_sha = sha256_file(&exe)?;
     let probe = probe_capabilities(data_dir, &exe)?;
     if !probe.probed {
-        std::fs::remove_dir_all(&version_staging).ok();
+        remove_managed_staging(&version_staging);
         return Err(String::from("the new engine did not print a version or help page; nothing was promoted"));
     }
     let result = promote_staged_version(data_dir, id, &version, &version_staging, &archive_sha, &binary_sha, channel);
     let _ = std::fs::remove_file(&main_zip);
     if let Some(path) = cudart_zip { let _ = std::fs::remove_file(path); }
-    let _ = std::fs::remove_dir_all(&staging);
+    remove_managed_staging(&staging);
     result.map(|mut value| {
         value["capabilities"] = serde_json::to_value(probe.capabilities).unwrap_or(Value::Null);
         value["probe"] = json!({ "helpChars": probe.help.chars().count(), "version": probe.version, "probed": probe.probed });
