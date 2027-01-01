@@ -15,11 +15,9 @@
 /// No font face is embedded in the executable. The SIL OFL 1.1 faces in `Release/ui/fonts/` and the
 /// SIL OFL 1.1 KaTeX faces in `Release/ui/assets/` are all kept as external files (served from disk at
 /// runtime) rather than embedded, so their face files live next to `OFL.txt` instead of being duplicated
-/// into the binary. Tauri embeds the whole frontendDist during `try_build`, so every `.ttf` / `.woff2`
-/// under the frontend is moved out of the tree for the duration of the build and restored afterwards; the
-/// `Drop` guard restores them even if the build panics. A build that aborts before the guard runs leaves
-/// its files in the temp stash, so `new` first recovers any leftover stash and puts those files back where
-/// they belong.
+/// into the binary. Tauri embeds the whole frontendDist during `try_build`, so the build copies the UI
+/// tree to a temporary directory and moves `.ttf` / `.woff2` files only inside that copy. The original
+/// Release/ tree is never moved, deleted or restored. Failed temporary stashes are left for inspection.
 struct FontStash {
     stash: std::path::PathBuf,
     moved: Vec<(std::path::PathBuf, std::path::PathBuf)>,
@@ -82,8 +80,6 @@ impl FontStash {
     /// Returns `None` when neither directory exists (nothing to stash). The original locations are recorded
     /// in a manifest so the files can be recovered, and in `moved` so `Drop` can put them back.
     fn new(fonts_dir: &std::path::Path, assets_dir: &std::path::Path) -> Option<Self> {
-        Self::recover_leftovers();
-
         let stash = std::env::temp_dir().join(format!("{}{}", STASH_PREFIX, std::process::id()));
         if stash.exists() {
             panic!("font stash still exists after recovery; refusing to reuse it");
@@ -141,71 +137,6 @@ impl FontStash {
         Some(FontStash { stash, moved })
     }
 
-    /// Restore any font files left in a temp stash by a build that aborted before its `Drop` guard ran.
-    /// Each leftover stash carries a manifest mapping each file back to its original location.
-    fn recover_leftovers() {
-        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let dir = entry.path();
-            if !dir.is_dir() {
-                continue;
-            }
-            let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name.starts_with(STASH_PREFIX) {
-                continue;
-            }
-            let manifest = dir.join(MANIFEST);
-            if !manifest.exists() {
-                // No manifest: the original locations are unknown, so leave the files for inspection.
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&manifest) else {
-                continue;
-            };
-            let mut all_restored = true;
-            for line in text.lines() {
-                let Some((orig, name)) = line.split_once('\t') else {
-                    all_restored = false;
-                    continue;
-                };
-                let relative = std::path::PathBuf::from(name);
-                if relative.as_os_str().is_empty()
-                    || relative.is_absolute()
-                    || relative.components().any(|component| {
-                        !matches!(component, std::path::Component::Normal(_))
-                    })
-                {
-                    all_restored = false;
-                    continue;
-                }
-                let orig = std::path::PathBuf::from(orig);
-                let dest = dir.join(relative);
-                if dest.exists() {
-                    if orig.exists() {
-                        all_restored = false;
-                        continue;
-                    }
-                    if let Some(parent) = orig.parent() {
-                        if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
-                            all_restored = false;
-                            continue;
-                        }
-                    }
-                    if std::fs::rename(&dest, &orig).is_err() {
-                        all_restored = false;
-                    }
-                }
-            }
-            // A locked or missing font must remain in the stash for a later recovery attempt.
-            if all_restored {
-                let _ = std::fs::remove_dir_all(&dir);
-            }
-        }
-    }
 }
 
 impl Drop for FontStash {
@@ -213,28 +144,115 @@ impl Drop for FontStash {
         if restore_moved(&self.moved) {
             let _ = std::fs::remove_dir_all(&self.stash);
         }
-        // Otherwise leave the manifest and stashed fonts for recover_leftovers on the next build.
+        // Otherwise leave the manifest and stashed fonts for manual inspection; no Release path is touched.
+    }
+}
+
+struct TempUiCopy {
+    path: std::path::PathBuf,
+}
+
+fn copy_ui_tree(source: &std::path::Path, destination: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(destination)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let target = destination.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("refusing to copy a symbolic link: {}", entry.path().display()),
+            ));
+        }
+        if file_type.is_dir() {
+            copy_ui_tree(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+impl TempUiCopy {
+    fn new(source: &std::path::Path) -> Result<Self, String> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "unstrata-ui-copy-{}-{serial}",
+            std::process::id()
+        ));
+        if path.exists() {
+            return Err(format!("temporary UI copy already exists: {}", path.display()));
+        }
+        if let Err(error) = copy_ui_tree(source, &path) {
+            let _ = std::fs::remove_dir_all(&path);
+            return Err(format!("could not copy the UI tree: {error}"));
+        }
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempUiCopy {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.path) {
+            eprintln!("could not remove temporary UI copy {}: {error}", self.path.display());
+        }
+    }
+}
+
+struct TauriConfigOverride {
+    original: Option<String>,
+}
+
+impl TauriConfigOverride {
+    fn new(ui_path: &std::path::Path) -> Result<Self, String> {
+        let original = std::env::var("TAURI_CONFIG").ok();
+        let mut config = match original.as_deref() {
+            Some(raw) => serde_json::from_str::<serde_json::Value>(raw)
+                .map_err(|error| format!("TAURI_CONFIG is not valid JSON: {error}"))?,
+            None => serde_json::json!({}),
+        };
+        if !config.is_object() {
+            return Err(String::from("TAURI_CONFIG must be a JSON object"));
+        }
+        let mut build = config.get("build").cloned().unwrap_or_else(|| serde_json::json!({}));
+        if !build.is_object() {
+            return Err(String::from("TAURI_CONFIG build must be a JSON object"));
+        }
+        let ui_text = ui_path
+            .to_str()
+            .ok_or_else(|| String::from("the temporary UI path is not valid UTF-8"))?;
+        build["frontendDist"] = serde_json::Value::String(ui_text.to_string());
+        config["build"] = build;
+        std::env::set_var("TAURI_CONFIG", config.to_string());
+        Ok(Self { original })
+    }
+}
+
+impl Drop for TauriConfigOverride {
+    fn drop(&mut self) {
+        match &self.original {
+            Some(raw) => std::env::set_var("TAURI_CONFIG", raw),
+            None => std::env::remove_var("TAURI_CONFIG"),
+        }
     }
 }
 
 fn main() {
-    // The frontendDist is `../Release/ui` (see tauri.conf.json); the SIL OFL faces live in its `fonts/`
-    // subdirectory and the KaTeX faces in its `assets/` subdirectory. `CARGO_MANIFEST_DIR` is the crate root
-    // (`src-tauri`), so the relative paths resolve to the release tree regardless of where cargo was invoked
-    // from.
+    // Never move or delete anything in Release/. Tauri reads a temporary copy of the UI tree, and the
+    // font stash operates only inside that copy. The original TAURI_CONFIG is restored on every exit.
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| "src-tauri".to_string());
-    let fonts_dir = std::path::PathBuf::from(&manifest_dir)
+    let release_ui = std::path::PathBuf::from(&manifest_dir)
         .join("..")
         .join("Release")
         .join("ui")
-        .join("fonts");
-    let assets_dir = std::path::PathBuf::from(&manifest_dir)
-        .join("..")
-        .join("Release")
-        .join("ui")
-        .join("assets");
-    // The fonts are stashed for the duration of the build and restored by the Drop guard at the end of this
-    // function, so `try_build` never sees them in the frontendDist.
+        .canonicalize()
+        .unwrap_or_else(|error| panic!("could not resolve Release/ui: {error}"));
+    let temp_ui = TempUiCopy::new(&release_ui).unwrap_or_else(|error| panic!("{error}"));
+    let _config_override = TauriConfigOverride::new(&temp_ui.path)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let fonts_dir = temp_ui.path.join("fonts");
+    let assets_dir = temp_ui.path.join("assets");
     let stash = FontStash::new(&fonts_dir, &assets_dir);
     let attributes = tauri_build::Attributes::new()
         .codegen(tauri_build::CodegenContext::new())
@@ -275,7 +293,7 @@ fn main() {
             }
         }
     }
-    // `stash` drops here, restoring the fonts to `Release/ui/fonts/` and `Release/ui/assets/` before the
-    // binary is linked.
+    // Restore fonts only in the temporary copy, then remove that copy. Release/ is never written.
     drop(stash);
+    drop(temp_ui);
 }
