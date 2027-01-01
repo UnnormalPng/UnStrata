@@ -1127,6 +1127,24 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn nul_in_argv_is_refused_before_spawn() {
+        let _guard = RUNTIME_TEST_LOCK.lock().expect("runtime test lock");
+        let result = run_sync(cmd_spec("echo before\0echo after", Duration::from_secs(1)));
+        assert!(result.is_err(), "an embedded NUL must not truncate CreateProcessW argv: {result:?}");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn nul_in_environment_is_refused_before_spawn() {
+        let _guard = RUNTIME_TEST_LOCK.lock().expect("runtime test lock");
+        let spec = cmd_spec("echo ok", Duration::from_secs(1))
+            .env_override("RUNNER_TEST_VALUE", "bad\0value");
+        let result = run_sync(spec);
+        assert!(result.is_err(), "an embedded NUL must not truncate the environment block: {result:?}");
+    }
+
     #[test]
     fn deadline_join_does_not_wait_for_a_blocked_worker() {
         let (sender, receiver) = std::sync::mpsc::channel();

@@ -1601,6 +1601,12 @@ mod kernel {
         extra_flags: u32,
         job: Option<*mut c_void>,
     ) -> Result<RawSpawn, String> {
+        if program.as_os_str().to_string_lossy().contains('\0')
+            || args.iter().any(|arg| arg.contains('\0'))
+            || cwd.map(|path| path.as_os_str().to_string_lossy().contains('\0')).unwrap_or(false)
+        {
+            return Err(String::from("process paths and arguments cannot contain NUL"));
+        }
         let exe = program.display().to_string();
         let mut line = quote_arg(&exe);
         for arg in args {
@@ -1899,6 +1905,16 @@ mod kernel {
         job: Option<*mut c_void>,
     ) -> Result<u32, String> {
         super::reject_batch_program(program)?;
+        for (key, value) in env {
+            if key.is_empty()
+                || key.contains('=')
+                || key.contains('\0')
+                || value.contains('\0')
+                || key.chars().any(|c| c.is_control())
+            {
+                return Err(String::from("the child environment contains an invalid name or NUL"));
+            }
+        }
         let raw = spawn_handles_raw(
             program,
             args,
