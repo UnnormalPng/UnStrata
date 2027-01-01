@@ -28,9 +28,9 @@ use hyper::StatusCode;
 /// convenience, never a limit - the field takes any `org/name`.
 pub const DEFAULT_REPO: &str = "unsloth/Qwen4-35B-A3B-GGUF";
 
-/// How much of a GGUF header is read. A header is a few hundred key-value pairs at the front of a file
-/// that may be 45 GB, so the read is bounded and the file handle is closed long before any weight.
-const HEADER_CAP: u64 = 1 << 20;
+/// How much of a GGUF header is read for metadata. Real tokenizer headers can exceed 4 MiB, so use
+/// the same bounded window as the size check; the file handle is still closed before any weight.
+const HEADER_CAP: u64 = SIZE_CHECK_CAP;
 
 /// The repository's `config.json` is a few kilobytes. Anything larger is not a config and is refused
 /// rather than parsed.
@@ -74,12 +74,6 @@ fn read_string_capped(b: &[u8], at: &mut usize, cap: usize) -> Option<String> {
 
 fn read_string(b: &[u8], at: &mut usize) -> Option<String> {
     read_string_capped(b, at, 4096)
-}
-
-/// Skip or capture one GGUF value. Scalars are returned as a number or a string; an array answers with
-/// its element type so the caller can skip it, because no metadata key this screen reads is an array.
-fn read_value(b: &[u8], at: &mut usize, vtype: u32) -> Option<Value> {
-    read_value_capped(b, at, vtype, 4096)
 }
 
 /// The same value reader with a caller-named cap on string values, so one header walk can serve real
@@ -141,7 +135,7 @@ pub fn gguf_meta(path: &Path) -> Value {
         let Some(key) = read_string(&bytes, &mut at) else { break };
         let Some(vtype) = le_u32(&bytes, at) else { break };
         at += 4;
-        let Some(value) = read_value(&bytes, &mut at, vtype) else { break };
+        let Some(value) = read_value_capped(&bytes, &mut at, vtype, SIZE_CHECK_VALUE_CAP) else { break };
         let interesting = key == "general.architecture"
             || key == "general.name"
             || key == "general.file_type"
@@ -1846,6 +1840,24 @@ mod tests {
         assert_eq!(head_file_choice(&rows3).as_deref(), Some("m.gguf"), "a projector is never the head file");
         assert_eq!(head_file_choice(&[json!({ "name": "readme.md", "bytes": 1 })]), None,
             "a listing without weight files probes nothing");
+    }
+
+    #[test]
+    fn metadata_reader_reads_past_large_template_values() {
+        use crate::download::gguf_fixture::{gguf_v3, kv_str, TmpDir};
+        let tmp = TmpDir::new("hf-meta-large-template");
+        let template = "T".repeat(1024 * 1024 - 128);
+        let body = gguf_v3(&[
+            kv_str("tokenizer.chat_template", &template),
+            kv_str("general.architecture", "qwen4"),
+        ], &[], 32, false);
+        let path = tmp.0.join("meta.gguf");
+        std::fs::write(&path, &body).unwrap();
+        let meta = gguf_meta(&path);
+        let keys = meta["keys"].as_array().expect("metadata keys are returned");
+        assert!(keys.iter().any(|row| {
+            row["key"].as_str() == Some("general.architecture") && row["value"].as_str() == Some("qwen4")
+        }), "a large preceding template must not hide later architecture metadata");
     }
 
     /// A real GGUF v3 header with a 5+ MiB tokenizer array, a 12 KB chat template and tensor info
