@@ -189,10 +189,15 @@ pub fn download_paths(dest_dir: &Path, file: &str, create: bool) -> Result<(Path
     let final_path = dest_dir.join(file);
     prepare_download_target(dest_dir, &final_path, create)?;
     let (part, meta) = part_paths(dest_dir, file);
+    prepare_download_target(dest_dir, &part, create)?;
+    prepare_download_target(dest_dir, &meta, create)?;
     Ok((final_path, part, meta))
 }
 
 pub fn sidecar_write(path: &Path, sc: &PartSidecar) -> std::io::Result<()> {
+    if crate::path_gate::path_has_reparse_point(path, true) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Other, "the sidecar path is a reparse point"));
+    }
     let payload = serde_json::json!({
         "repo": sc.repo,
         "file": sc.file,
@@ -201,10 +206,15 @@ pub fn sidecar_write(path: &Path, sc: &PartSidecar) -> std::io::Result<()> {
         "sha256": sc.sha256,
         "etag": sc.etag,
     });
-    std::fs::write(path, serde_json::to_vec_pretty(&payload).unwrap_or_default())
+    let bytes = serde_json::to_vec_pretty(&payload).unwrap_or_default();
+    crate::compat::atomic_write_bytes(path, &bytes)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err))
 }
 
 pub fn sidecar_read(path: &Path) -> Option<PartSidecar> {
+    if crate::path_gate::path_has_reparse_point(path, true) {
+        return None;
+    }
     let parsed: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     Some(PartSidecar {
         repo: parsed["repo"].as_str().unwrap_or("").to_string(),
@@ -234,6 +244,9 @@ pub fn verified_sidecar_write(
     verified_mtime_ms: u64,
     verified_sha256: &str,
 ) -> std::io::Result<()> {
+    if crate::path_gate::path_has_reparse_point(path, true) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Other, "the verified sidecar path is a reparse point"));
+    }
     let payload = serde_json::json!({
         "repo": sc.repo,
         "file": sc.file,
@@ -246,10 +259,15 @@ pub fn verified_sidecar_write(
         "verifiedMtimeMs": verified_mtime_ms,
         "verifiedSha256": verified_sha256,
     });
-    std::fs::write(path, serde_json::to_vec_pretty(&payload).unwrap_or_default())
+    let bytes = serde_json::to_vec_pretty(&payload).unwrap_or_default();
+    crate::compat::atomic_write_bytes(path, &bytes)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err))
 }
 
 pub fn verified_sidecar_read(path: &Path) -> Option<VerifiedProvenance> {
+    if crate::path_gate::path_has_reparse_point(path, true) {
+        return None;
+    }
     let raw = std::fs::read(path).ok()?;
     let parsed: Value = serde_json::from_slice(&raw).ok()?;
     if parsed["verified"].as_bool() != Some(true) {
@@ -367,6 +385,12 @@ pub async fn stream_resume(
     use futures::StreamExt;
     use std::io::Write;
     use std::sync::atomic::Ordering;
+    if crate::path_gate::path_has_reparse_point(part, true)
+        || crate::path_gate::path_has_reparse_point(meta, true)
+        || crate::path_gate::path_has_reparse_point(log, true)
+    {
+        return Err(String::from("the download fragment, sidecar or log path is a reparse point"));
+    }
     let part_len = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
     let have = sidecar_read(meta);
     let (start, reuse) = resume_plan(part_len, have.as_ref(), want);
