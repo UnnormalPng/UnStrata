@@ -937,10 +937,11 @@ async function persistActiveSession() {
     messages: state.messages.map(serializeForSave),
     model: state.loadedModelId || state.selectedPath,
   };
+  const messageCount = payload.messages.length;
   state.saveChain = state.saveChain.then(() => api.saveSession(payload)).then(() => {
     session.title = title;
     session.updatedAt = new Date().toISOString();
-    session.messages = state.messages.length;
+    session.messages = messageCount;
     renderSessions();
   }).catch((error) => { showError(error); });
   return state.saveChain;
