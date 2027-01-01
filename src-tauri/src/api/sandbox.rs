@@ -78,11 +78,33 @@ pub async fn run_snippet(state: &AppState, dir: &Path, language: &str, code: &st
     if code.chars().count() > SNIPPET_MAX {
         return Err(format!("a snippet longer than {SNIPPET_MAX} characters is not a snippet"));
     }
+    if let Some(reason) = crate::api::tools::tools_guard_reason(code) {
+        return Err(reason);
+    }
+    if crate::api::tools::path_has_reparse_point(dir, true) {
+        return Err(String::from("the sandbox folder or one of its parents is a reparse point"));
+    }
+    std::fs::create_dir_all(dir).map_err(|why| format!("the sandbox folder could not be made: {why}"))?;
+    if crate::api::tools::path_has_reparse_point(dir, false) {
+        return Err(String::from("the sandbox folder is not a regular directory"));
+    }
     let mark = SNIPPET_MARK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let run_dir = dir.join(format!("run-{}-{}", std::process::id(), mark));
-    std::fs::create_dir_all(run_dir.as_path()).map_err(|why| format!("the sandbox folder could not be made: {why}"))?;
+    std::fs::create_dir(&run_dir).map_err(|why| format!("the sandbox run folder could not be made: {why}"))?;
+    if crate::api::tools::path_has_reparse_point(&run_dir, false) {
+        let _ = std::fs::remove_dir(&run_dir);
+        return Err(String::from("the sandbox run folder is not a regular directory"));
+    }
     let path = run_dir.join(file);
-    std::fs::write(&path, code).map_err(|why| format!("the snippet could not be written: {why}"))?;
+    let write_result = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, code.as_bytes()));
+    if let Err(why) = write_result {
+        let _ = std::fs::remove_dir_all(&run_dir);
+        return Err(format!("the snippet could not be written: {why}"));
+    }
 
     let started = std::time::Instant::now();
     let spec = crate::process_runner::ProcessSpec::new(runner, &run_dir, Duration::from_secs(RUN_TIMEOUT_SEC))

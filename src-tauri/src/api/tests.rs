@@ -11872,3 +11872,18 @@ mod batch2b1d_tests {
         assert_eq!(value["status"].as_str(), Some("error"));
     }
 }
+
+#[cfg(test)]
+mod sandbox_guard_tests {
+    #[tokio::test]
+    async fn sandbox_guard_refuses_before_creating_a_run_folder() {
+        let root = std::env::temp_dir().join(format!("unstrata-sandbox-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = crate::AppState::new(root.clone(), root.join("data"));
+        let error = super::sandbox::run_snippet(&state, &root, "ps1", "powershell -enc AAAA")
+            .await
+            .expect_err("an encoded shell payload is refused");
+        assert!(error.contains("encoded PowerShell"), "the guard reason is preserved: {error}");
+        assert!(!root.exists(), "the refusal happens before any sandbox write");
+    }
+}

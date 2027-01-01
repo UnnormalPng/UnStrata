@@ -5796,10 +5796,44 @@ pub(crate) fn checkpoint_prune(state: &AppState, before_ms: u64) -> (Value, Stat
 
 /// The id a checkpoint door accepts: bounded, no path shape, no traversal.
 fn checkpoint_id_ok(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && !id.contains("..")
-        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    if id.is_empty() || id.len() > 128 || id == "." || id == ".." || id.contains("..") || id.ends_with('.') {
+        return false;
+    }
+    if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
+        return false;
+    }
+    let stem = id.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return false;
+    }
+    for family in ["COM", "LPT"] {
+        if stem.len() == 4 && stem.starts_with(family) {
+            if let Some(last) = stem.as_bytes().get(3) {
+                if (b'1'..=b'9').contains(last) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn checkpoint_sha_ok(sha: &str) -> bool {
+    sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn checkpoint_dir(state: &AppState, id: &str) -> Result<PathBuf, String> {
+    let root = checkpoint_root(state);
+    let dir = root.join(id);
+    if path_has_reparse_point(&dir, true) {
+        return Err(String::from("the checkpoint folder or one of its parents is a reparse point"));
+    }
+    let root_real = root.canonicalize().map_err(|why| format!("the checkpoint root could not be read: {why}"))?;
+    let dir_real = dir.canonicalize().map_err(|why| format!("the checkpoint folder could not be read: {why}"))?;
+    if !crate::path_gate::paths_contained(&root_real, &dir_real) {
+        return Err(String::from("the checkpoint folder escapes its root"));
+    }
+    Ok(dir_real)
 }
 
 /// List the checkpoints newest first, manifests parsed, capped so a long session stays readable.
@@ -5869,7 +5903,15 @@ pub(crate) fn restore_checkpoint(state: &AppState, id: &str, what: &str) -> (Val
             StatusCode::BAD_REQUEST,
         );
     }
-    let dir = checkpoint_root(state).join(id);
+    let dir = match checkpoint_dir(state, id) {
+        Ok(dir) => dir,
+        Err(why) => {
+            return (
+                serde_json::json!({ "status": "error", "error": why }),
+                StatusCode::BAD_REQUEST,
+            );
+        }
+    };
     let Ok(text) = std::fs::read_to_string(dir.join("manifest.json")) else {
         return (
             serde_json::json!({ "status": "error", "error": format!("no checkpoint named {id}") }),
@@ -5883,6 +5925,8 @@ pub(crate) fn restore_checkpoint(state: &AppState, id: &str, what: &str) -> (Val
         );
     };
     let root = tool_scope_root(state);
+    let gate = crate::path_gate::PathGate::new(&root, crate::path_gate::Scope::Workspace)
+        .with_data_dir(&state.data_dir);
     let mut restored = 0u64;
     let mut removed = 0u64;
     let mut chat_restored = false;
@@ -5897,14 +5941,30 @@ pub(crate) fn restore_checkpoint(state: &AppState, id: &str, what: &str) -> (Val
             );
         };
         for entry in files {
-            let path = PathBuf::from(entry["path"].as_str().unwrap_or(""));
-            if path.as_os_str().is_empty() || checkpoint_excluded(&root, &path) {
+            let raw_path = entry["path"].as_str().unwrap_or("");
+            let path = match gate.resolve(raw_path, crate::path_gate::AccessMode::Write) {
+                Ok(path) => path,
+                Err(why) => {
+                    errors.push(format!("{raw_path}: the restore path was refused by PathGate: {why}"));
+                    continue;
+                }
+            };
+            if checkpoint_excluded(&root, &path) {
                 errors.push(format!("{}: the restore path is excluded", path.display()));
                 continue;
             }
             match entry["origSha"].as_str() {
                 Some(sha) => {
-                    let bytes = match std::fs::read(dir.join(format!("{sha}.bin"))) {
+                    if !checkpoint_sha_ok(sha) {
+                        errors.push(format!("{}: the checkpoint blob name is not a SHA-256 digest", path.display()));
+                        continue;
+                    }
+                    let blob = dir.join(format!("{sha}.bin"));
+                    if path_has_reparse_point(&blob, false) {
+                        errors.push(format!("{}: the checkpoint blob is a reparse point", path.display()));
+                        continue;
+                    }
+                    let bytes = match std::fs::read(&blob) {
                         Ok(bytes) => bytes,
                         Err(why) => {
                             errors.push(format!("{}: the checkpoint blob could not be read: {why}", path.display()));
@@ -5957,11 +6017,19 @@ pub(crate) fn restore_checkpoint(state: &AppState, id: &str, what: &str) -> (Val
         let chat_path = dir.join("chat.jsonl");
         if !chat_path.is_file() {
             errors.push(String::from("the checkpoint has no transcript to restore"));
-        } else if let Some(target) = manifest["chat"].as_str() {
-            let target = PathBuf::from(target);
-            /* The transcript target must sit in this host's own session folder. */
-            if !path_in_folder(&target, &state.data_dir.join("sessions")) {
-                errors.push(format!("{}: the transcript target is outside the session folder", target.display()));
+        } else if let Some(raw_target) = manifest["chat"].as_str() {
+            let sessions = state.data_dir.join("sessions");
+            let chat_gate = crate::path_gate::PathGate::new(&sessions, crate::path_gate::Scope::Data)
+                .with_data_dir(&state.data_dir);
+            let target = match chat_gate.resolve(raw_target, crate::path_gate::AccessMode::Write) {
+                Ok(target) => target,
+                Err(why) => {
+                    errors.push(format!("{raw_target}: the transcript target was refused by PathGate: {why}"));
+                    PathBuf::new()
+                }
+            };
+            if target.as_os_str().is_empty() {
+                /* The error above is the refusal; do not touch a fallback path. */
             } else {
                 let bytes = match std::fs::read(&chat_path) {
                     Ok(bytes) => Some(bytes),
@@ -6036,7 +6104,15 @@ pub(crate) fn checkpoint_diff(state: &AppState, id: &str, wanted: &str) -> (Valu
             StatusCode::BAD_REQUEST,
         );
     }
-    let dir = checkpoint_root(state).join(id);
+    let dir = match checkpoint_dir(state, id) {
+        Ok(dir) => dir,
+        Err(why) => {
+            return (
+                serde_json::json!({ "status": "error", "error": why }),
+                StatusCode::BAD_REQUEST,
+            );
+        }
+    };
     let Ok(text) = std::fs::read_to_string(dir.join("manifest.json")) else {
         return (
             serde_json::json!({ "status": "error", "error": format!("no checkpoint named {id}") }),
@@ -6058,8 +6134,22 @@ pub(crate) fn checkpoint_diff(state: &AppState, id: &str, wanted: &str) -> (Valu
             StatusCode::NOT_FOUND,
         );
     };
+    for sha in [entry["origSha"].as_str(), entry["afterSha"].as_str()].into_iter().flatten() {
+        if !checkpoint_sha_ok(sha) {
+            return (
+                serde_json::json!({ "status": "error", "error": "the checkpoint manifest contains an invalid blob name" }),
+                StatusCode::BAD_REQUEST,
+            );
+        }
+    }
     let read_side = |sha: Option<&str>| -> Vec<String> {
-        sha.and_then(|s| std::fs::read(dir.join(format!("{s}.bin"))).ok())
+        sha.and_then(|s| {
+            let blob = dir.join(format!("{s}.bin"));
+            if path_has_reparse_point(&blob, false) {
+                return None;
+            }
+            std::fs::read(blob).ok()
+        })
             .map(|bytes| String::from_utf8_lossy(&bytes).lines().map(str::to_string).collect())
             .unwrap_or_default()
     };
@@ -7257,6 +7347,49 @@ mod mention_tests {
         assert!(names.contains(&String::from("f-note.md")), "the moved-away root falls back to the release dir: {names:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_guard_tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_ids_and_blob_names_are_bounded() {
+        assert!(!checkpoint_id_ok("."));
+        assert!(!checkpoint_id_ok(".."));
+        assert!(!checkpoint_id_ok("CON"));
+        assert!(!checkpoint_id_ok("com1"));
+        assert!(!checkpoint_id_ok("ckpt-1."));
+        assert!(checkpoint_id_ok("ckpt-123-abc"));
+        assert!(checkpoint_sha_ok(&"a".repeat(64)));
+        assert!(!checkpoint_sha_ok("../outside"));
+        assert!(!checkpoint_sha_ok(&"a".repeat(63)));
+    }
+
+    #[test]
+    fn restore_rejects_a_bad_blob_name_without_touching_the_file() {
+        let root = std::env::temp_dir().join(format!("unstrata-checkpoint-blob-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe = root.join("exe");
+        let data = root.join("data");
+        std::fs::create_dir_all(&exe).expect("workspace");
+        std::fs::create_dir_all(&data).expect("data");
+        let state = AppState::new(exe.clone(), data.clone());
+        let victim = exe.join("victim.txt");
+        std::fs::write(&victim, b"keep me").expect("victim");
+        let dir = checkpoint_root(&state).join("ckpt-safe");
+        std::fs::create_dir_all(&dir).expect("checkpoint");
+        let manifest = serde_json::json!({
+            "id": "ckpt-safe",
+            "files": [{ "path": "victim.txt", "origSha": "../outside", "afterSha": null }],
+            "chat": null
+        });
+        std::fs::write(dir.join("manifest.json"), manifest.to_string()).expect("manifest");
+        let (_value, status) = restore_checkpoint(&state, "ckpt-safe", "files");
+        assert_ne!(status, StatusCode::OK, "an invalid blob name is refused");
+        assert_eq!(std::fs::read(&victim).expect("victim bytes"), b"keep me");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

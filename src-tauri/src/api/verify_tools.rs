@@ -1392,27 +1392,62 @@ pub(crate) fn sys_probe(state: &AppState, body: &[u8]) -> (Value, StatusCode) {
         }
     };
     let ports: Vec<u16> = match parsed["ports"].as_array() {
-        Some(rows) => rows
-            .iter()
-            .filter_map(|row| row.as_u64().map(|v| v as u16))
-            .take(16)
-            .collect(),
+        Some(rows) => {
+            let mut found = Vec::new();
+            for row in rows.iter().take(16) {
+                let Some(value) = row.as_u64() else {
+                    return (serde_json::json!({ "status": "error", "reason": "every port must be an unsigned integer" }), StatusCode::BAD_REQUEST);
+                };
+                let Ok(port) = u16::try_from(value) else {
+                    return (serde_json::json!({ "status": "error", "reason": format!("port {value} is outside 0..=65535") }), StatusCode::BAD_REQUEST);
+                };
+                found.push(port);
+            }
+            found
+        }
         None => sys_ports(),
     };
     let names: Vec<String> = match parsed["names"].as_array() {
-        Some(rows) => rows
-            .iter()
-            .filter_map(|row| row.as_str().map(|s| s.to_lowercase()))
-            .take(16)
-            .collect(),
+        Some(rows) => {
+            let mut found = Vec::new();
+            for row in rows.iter().take(16) {
+                let Some(raw) = row.as_str() else {
+                    return (serde_json::json!({ "status": "error", "reason": "every process name filter must be text" }), StatusCode::BAD_REQUEST);
+                };
+                let name = raw.trim().to_lowercase();
+                if name.is_empty() || name.len() > 128 {
+                    return (serde_json::json!({ "status": "error", "reason": "process name filters must be non-empty and at most 128 characters" }), StatusCode::BAD_REQUEST);
+                }
+                found.push(name);
+            }
+            found
+        }
         None => SYS_NAME_FILTERS.iter().map(|s| s.to_string()).collect(),
     };
     let disks: Vec<PathBuf> = match parsed["disks"].as_array() {
-        Some(rows) => rows
-            .iter()
-            .filter_map(|row| row.as_str().map(|raw| state.exe_dir.join(raw)))
-            .take(8)
-            .collect(),
+        Some(rows) => {
+            let mut found = Vec::new();
+            for row in rows.iter().take(8) {
+                let Some(raw) = row.as_str() else {
+                    return (serde_json::json!({ "status": "error", "reason": "every disk path must be text" }), StatusCode::BAD_REQUEST);
+                };
+                let model_root = state.exe_dir.join("models");
+                let mut resolved = None;
+                for root in [&state.exe_dir, &state.data_dir, &model_root] {
+                    let gate = crate::path_gate::PathGate::new(root, crate::path_gate::Scope::Data)
+                        .with_data_dir(&state.data_dir);
+                    if let Ok(path) = gate.resolve_with(raw, crate::path_gate::AccessMode::List, false) {
+                        resolved = Some(path);
+                        break;
+                    }
+                }
+                let Some(path) = resolved else {
+                    return (serde_json::json!({ "status": "error", "reason": format!("disk path {raw:?} is outside the app and data folders") }), StatusCode::BAD_REQUEST);
+                };
+                found.push(path);
+            }
+            found
+        }
         None => vec![state.exe_dir.clone(), state.exe_dir.join("models"), state.data_dir.clone()],
     };
 
@@ -2025,5 +2060,27 @@ mod tests {
         assert_eq!(value["matched"], 2, "a key and a value count the rows that hold it");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod sys_probe_guard_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_probe_values_are_refused_before_any_machine_read() {
+        let root = std::env::temp_dir().join(format!("unstrata-sys-probe-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("probe root");
+        let state = AppState::new(root.clone(), root.join("data"));
+        let (_value, status) = sys_probe(&state, br#"{"ports":[65536]}"#);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a port cannot be truncated into range");
+        let (_value, status) = sys_probe(&state, br#"{"ports":[-1]}"#);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a negative port is refused");
+        let (_value, status) = sys_probe(&state, br#"{"names":[""]}"#);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "an empty filter would match every process");
+        let (_value, status) = sys_probe(&state, br#"{"disks":[".."]}"#);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a parent path cannot escape the probe roots");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
