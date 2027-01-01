@@ -651,7 +651,10 @@ pub fn finish_part(part: &Path, meta: &Path, want: &PartSidecar, final_path: &Pa
             ));
         }
     }
-    std::fs::rename(part, final_path).map_err(|e| format!("the fragment could not be renamed into place: {e}"))?;
+    let (rename_result, _) = crate::compat::rename_over(part, final_path);
+    if let Err(err) = rename_result {
+        return Err(format!("the fragment could not be renamed into place: {err}"));
+    }
     let final_meta = match std::fs::symlink_metadata(final_path) {
         Ok(meta) if meta.is_file() && !reparse_metadata(&meta) => meta,
         _ => return Err(String::from("the renamed file is not a regular file; it is present but unverified")),
