@@ -20,7 +20,6 @@
 /// Release/ tree is never moved, deleted or restored. Failed temporary stashes are left for inspection.
 struct FontStash {
     stash: std::path::PathBuf,
-    moved: Vec<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
 const STASH_PREFIX: &str = "unstrata-fonts-";
@@ -134,17 +133,15 @@ impl FontStash {
             fail_and_restore(&stash, &moved, format!("could not write font stash manifest: {error}"));
         }
 
-        Some(FontStash { stash, moved })
+        Some(FontStash { stash })
     }
 
 }
 
 impl Drop for FontStash {
     fn drop(&mut self) {
-        if restore_moved(&self.moved) {
-            let _ = std::fs::remove_dir_all(&self.stash);
-        }
-        // Otherwise leave the manifest and stashed fonts for manual inspection; no Release path is touched.
+        // The UI copy remains under OUT_DIR for rustc. Discard only the stashed copies; Release/ is untouched.
+        let _ = std::fs::remove_dir_all(&self.stash);
     }
 }
 
@@ -175,28 +172,18 @@ fn copy_ui_tree(source: &std::path::Path, destination: &std::path::Path) -> std:
 
 impl TempUiCopy {
     fn new(source: &std::path::Path) -> Result<Self, String> {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "unstrata-ui-copy-{}-{serial}",
-            std::process::id()
-        ));
+        let out_dir = std::env::var("OUT_DIR")
+            .map_err(|_| String::from("OUT_DIR is required for the temporary UI copy"))?;
+        let path = std::path::PathBuf::from(out_dir).join("ui-copy");
         if path.exists() {
-            return Err(format!("temporary UI copy already exists: {}", path.display()));
+            std::fs::remove_dir_all(&path)
+                .map_err(|error| format!("could not clear the previous UI copy: {error}"))?;
         }
         if let Err(error) = copy_ui_tree(source, &path) {
             let _ = std::fs::remove_dir_all(&path);
             return Err(format!("could not copy the UI tree: {error}"));
         }
         Ok(Self { path })
-    }
-}
-
-impl Drop for TempUiCopy {
-    fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.path) {
-            eprintln!("could not remove temporary UI copy {}: {error}", self.path.display());
-        }
     }
 }
 
@@ -219,10 +206,21 @@ impl TauriConfigOverride {
         if !build.is_object() {
             return Err(String::from("TAURI_CONFIG build must be a JSON object"));
         }
+        let manifest_dir = std::path::PathBuf::from(
+            std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| "src-tauri".to_string()),
+        )
+        .canonicalize()
+        .map_err(|error| format!("could not resolve the crate directory: {error}"))?;
+        let ui_path = ui_path
+            .canonicalize()
+            .map_err(|error| format!("could not resolve the temporary UI path: {error}"))?;
         let ui_text = ui_path
-            .to_str()
-            .ok_or_else(|| String::from("the temporary UI path is not valid UTF-8"))?;
-        build["frontendDist"] = serde_json::Value::String(ui_text.to_string());
+            .strip_prefix(&manifest_dir)
+            .ok()
+            .and_then(|path| path.to_str())
+            .ok_or_else(|| String::from("the temporary UI path must be inside the crate directory"))?
+            .replace('\\', "/");
+        build["frontendDist"] = serde_json::Value::String(ui_text);
         config["build"] = build;
         std::env::set_var("TAURI_CONFIG", config.to_string());
         Ok(Self { original })
@@ -248,6 +246,7 @@ fn main() {
         .join("ui")
         .canonicalize()
         .unwrap_or_else(|error| panic!("could not resolve Release/ui: {error}"));
+    println!("cargo:rerun-if-changed={}", release_ui.display());
     let temp_ui = TempUiCopy::new(&release_ui).unwrap_or_else(|error| panic!("{error}"));
     let _config_override = TauriConfigOverride::new(&temp_ui.path)
         .unwrap_or_else(|error| panic!("{error}"));
@@ -293,7 +292,7 @@ fn main() {
             }
         }
     }
-    // Restore fonts only in the temporary copy, then remove that copy. Release/ is never written.
+    // Keep the UI copy under OUT_DIR for rustc. Discard only the font stash; Release/ is never written.
     drop(stash);
     drop(temp_ui);
 }
