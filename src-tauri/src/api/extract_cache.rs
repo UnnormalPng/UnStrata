@@ -15,9 +15,9 @@ pub(crate) const EXTRACT_CACHE_ENTRIES: usize = 64;
 pub(crate) static EXTRACT_CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (Value, StatusCode)>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-/// The cache key for a request, or nothing when the request has no file on disk to version. The two
-/// preference parts arrive as strings from the settings surface; when a caller has not sent them the
-/// defaults match the shipped defaults, so an unset preference and an explicit default share one row.
+/// The cache key for a request, or nothing when the request has no file on disk to version. The output
+/// cap and the two preference parts arrive from the settings surface; when a caller has not sent them
+/// the defaults match the shipped defaults, so an unset preference and an explicit default share one row.
 pub(crate) fn cache_name(state: &AppState, body: &[u8]) -> Option<String> {
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
@@ -47,7 +47,14 @@ pub(crate) fn cache_name(state: &AppState, body: &[u8]) -> Option<String> {
         Some(value) => value,
         None => "auto",
     };
-    Some(format!("{}|{}|{}|{}", path.display(), fingerprint_value, video_fps, vision_mode))
+    let max_bytes = parsed["max_bytes"].clone();
+    Some(serde_json::to_string(&serde_json::json!([
+        path.display().to_string(),
+        fingerprint_value,
+        video_fps,
+        vision_mode,
+        max_bytes,
+    ])).ok()?)
 }
 
 /// A stored answer for a key that still matches the file on disk. The reply shape is exactly what the
@@ -223,6 +230,17 @@ mod guards {
         let slow = cache_name(&state, br#"{"path":"clip.mp4","video_fps":"1.0"}"#);
         let fast = cache_name(&state, br#"{"path":"clip.mp4","video_fps":"5.0"}"#);
         assert_ne!(slow, fast, "a different frame rate must not replay the old transcript");
+    }
+
+    #[test]
+    fn an_output_cap_that_moves_asks_for_another_row() {
+        let root = std::env::temp_dir().join("unstrata-extract-cache-cap");
+        std::fs::create_dir_all(&root).ok();
+        std::fs::write(root.join("notes.md"), b"# notes\nfirst version\n").ok();
+        let state = AppState::new(root.clone(), root.clone());
+        let small = cache_name(&state, br#"{"path":"notes.md","max_bytes":1}"#);
+        let large = cache_name(&state, br#"{"path":"notes.md","max_bytes":2}"#);
+        assert_ne!(small, large, "a different output cap must not replay a truncated reply");
     }
 
     #[test]
