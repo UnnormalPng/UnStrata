@@ -14,6 +14,7 @@ pub(crate) const RUNTIMES_FOLDER: &str = "runtimes";
 pub(crate) const MAX_RUNTIME_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const MAX_RUNTIME_ENTRIES: usize = crate::engine::updater::UPDATER_MAX_ENTRIES;
 static STAGING_COUNTER: AtomicUsize = AtomicUsize::new(0);
+static RUNTIME_LIFECYCLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Debug, Clone)]
 pub(crate) struct InstallRequest {
@@ -378,10 +379,11 @@ pub(crate) fn install_runtime_bytes(data_dir: &Path, request: &InstallRequest, b
 
 fn install_runtime_file(data_dir: &Path, request: &InstallRequest, stage: &Path) -> Result<Value, String> {
     validate_request(request)?;
+    let _lifecycle = RUNTIME_LIFECYCLE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     crate::engine::updater::validate_download_file(stage, request.size, &request.sha256)
         .map_err(|err| format!("runtime verification failed: {err}"))?;
     let final_dir = version_dir(data_dir, &request.id, &request.version);
-    if final_dir.exists() {
+    if std::fs::symlink_metadata(&final_dir).is_ok() {
         let removed = super::modules_registry::record(data_dir, &request.id)?
             .map(|row| row.state == super::modules_registry::ModuleState::Removed)
             .unwrap_or(false);
@@ -422,7 +424,11 @@ fn install_runtime_file(data_dir: &Path, request: &InstallRequest, stage: &Path)
         let final_parent = final_dir.parent().ok_or_else(|| String::from("the runtime version has no parent folder"))?;
         std::fs::create_dir_all(final_parent).map_err(|err| format!("the runtime parent could not be created: {err}"))?;
         crate::download::reject_download_reparse_components(final_parent)?;
-        std::fs::rename(&staging, &final_dir).map_err(|err| format!("the verified runtime could not be promoted: {err}"))?;
+        crate::download::reject_download_reparse_components(&final_dir)?;
+        let (rename_result, _) = crate::compat::rename_over(&staging, &final_dir);
+        if let Err(err) = rename_result {
+            return Err(format!("the verified runtime could not be promoted: {err}"));
+        }
         let mut record = super::modules_registry::implicit_record(
             &request.id,
             super::modules_registry::runtime_name(&request.id),
@@ -524,6 +530,7 @@ pub(crate) async fn verify_route(data_dir: &Path, body: &[u8]) -> (Value, Status
     };
     let owned = data_dir.to_path_buf();
     match tokio::task::spawn_blocking(move || {
+        let _lifecycle = RUNTIME_LIFECYCLE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (path, digest) = inspect_runtime(&owned, &id, &version)?;
         let mut record = super::modules_registry::record(&owned, &id)?
             .ok_or_else(|| String::from("the runtime is not registered"))?;
@@ -573,6 +580,7 @@ pub(crate) async fn remove_route(data_dir: &Path, body: &[u8]) -> (Value, Status
     };
     let owned = data_dir.to_path_buf();
     match tokio::task::spawn_blocking(move || {
+        let _lifecycle = RUNTIME_LIFECYCLE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let raw_target = version_dir(&owned, &id, &version);
         let mut record = super::modules_registry::record(&owned, &id)?
             .ok_or_else(|| String::from("the runtime is not registered"))?;
@@ -585,8 +593,12 @@ pub(crate) async fn remove_route(data_dir: &Path, body: &[u8]) -> (Value, Status
             record.reason = Some(String::from("runtime removed by explicit user action"));
             super::modules_registry::put(&owned, record.clone())?;
         }
-        if !raw_target.exists() {
-            return Ok::<Value, String>(serde_json::json!({ "ok": true, "runtime": record.view(), "removed": crate::api::tools::display_path(&raw_target) }));
+        match std::fs::symlink_metadata(&raw_target) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok::<Value, String>(serde_json::json!({ "ok": true, "runtime": record.view(), "removed": crate::api::tools::display_path(&raw_target) }));
+            }
+            Err(err) => return Err(format!("the runtime target could not be inspected: {err}")),
         }
         let target = canonical_runtime_version(&owned, &id, &version)?;
         remove_runtime_dir(&target)?;
